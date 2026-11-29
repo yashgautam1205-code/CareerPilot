@@ -1,0 +1,16 @@
+.env
+.env.local
+.env.*.local
+node_modules/
+dist/
+build/
+coverage/
+*.log
+.DS_Store
+backend/dist/
+
+# TypeScript build information
+*.tsbuildinfo
+
+# TypeScript build information
+*.tsbuildinfo
