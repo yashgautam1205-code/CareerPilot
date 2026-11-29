@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { connectDatabase } from '../config/database.js';
-import { checkAiHealth, getAiConfiguration } from '../services/ai-provider.js';
+import { checkAiHealth } from '../services/gemini.js';
 
 export const healthRouter = Router();
 
@@ -29,37 +29,29 @@ healthRouter.get('/database', async (_req, res) => {
   });
 });
 
-healthRouter.get('/ollama', async (_req, res) => {
-  const status = await checkAiHealth();
-  const available = status.reachable && status.modelAvailable;
-  res.status(available ? 200 : 503).json({
-    success: available,
-    message: available
-      ? 'Local Ollama service and model are available'
-      : status.reachable
-        ? 'Ollama is responding but the configured model is unavailable'
-        : 'The local Ollama service is unavailable',
+healthRouter.get('/ai', (_req, res) => {
+  const status = checkAiHealth();
+  res.status(status.configured ? 200 : 503).json({
+    success: status.configured,
+    message: status.configured ? 'Gemini is configured' : 'Gemini is not configured',
     data: {
       configured: status.configured,
-      reachable: status.reachable,
-      modelAvailable: status.modelAvailable,
+      provider: status.provider,
       model: status.model,
-      status: available ? 'healthy' : 'unavailable',
+      status: status.configured ? 'configured' : 'not_configured',
     },
   });
 });
 
 healthRouter.get('/integrations', async (_req, res) => {
   const database = await connectDatabase();
-  const ollama = await checkAiHealth();
-  const ai = getAiConfiguration();
-  const aiAvailable = ollama.reachable && ollama.modelAvailable;
+  const ai = checkAiHealth();
 
-  res.status(database.connected && aiAvailable ? 200 : 503).json({
-    success: database.connected && aiAvailable,
+  res.status(database.connected && ai.configured ? 200 : 503).json({
+    success: database.connected && ai.configured,
     message: 'Integration status',
     data: {
-      status: database.connected && aiAvailable ? 'healthy' : 'partial',
+      status: database.connected && ai.configured ? 'healthy' : 'partial',
       database: {
         configured: database.configured,
         connected: database.connected,
@@ -68,8 +60,6 @@ healthRouter.get('/integrations', async (_req, res) => {
         configured: ai.configured,
         provider: ai.provider,
         model: ai.model,
-        reachable: ollama.reachable,
-        modelAvailable: ollama.modelAvailable,
       },
     },
   });

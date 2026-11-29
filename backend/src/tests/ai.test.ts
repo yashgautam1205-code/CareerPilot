@@ -5,12 +5,21 @@ import test from 'node:test';
 import request from 'supertest';
 import { app } from '../app.js';
 import { getPrismaClient } from '../config/database.js';
+import { setGeminiClientForTesting } from '../services/gemini.js';
 
 const prisma = getPrismaClient();
 if (!prisma) throw new Error('AI tests require DATABASE_URL.');
 
 const password = 'Test-only-password-9';
 const createdEmails: string[] = [];
+
+function installGeminiResponse(text: string, finishReason = 'STOP'): void {
+  setGeminiClientForTesting({
+    models: {
+      generateContent: async () => ({ text, candidates: [{ finishReason }] }),
+    },
+  });
+}
 
 async function registerStudent(firstName: string): Promise<{ token: string; email: string }> {
   const email = `ai-${firstName.toLowerCase()}-${randomUUID()}@example.test`;
@@ -142,19 +151,14 @@ test('Phase 5: skill-gap analysis and refresh', async () => {
   assert.equal(gapProfile.status, 200);
 
   const previousMock = process.env.AI_TEST_MOCK;
-  const previousFetch = globalThis.fetch;
   process.env.AI_TEST_MOCK = 'false';
-  globalThis.fetch = async () => new Response(JSON.stringify({
-    done: true,
-    done_reason: 'stop',
-    message: { content: JSON.stringify({
+  installGeminiResponse(JSON.stringify({
       summary: 'The model returned only two of the verified requirements for this career path.',
       gaps: [
         { skillName: 'React', requiredProficiency: 3, reason: 'React is a core frontend framework used to build user interfaces.', resources: ['Build a small React app.'] },
         { skillName: 'Backend development', requiredProficiency: 2, reason: 'Backend development is required to build server side application logic.', resources: ['Build a small REST service.'] },
       ],
-    }) },
-  }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }));
 
   try {
     const omission = await request(app).post('/api/v1/skill-gaps/analyze')
@@ -167,7 +171,7 @@ test('Phase 5: skill-gap analysis and refresh', async () => {
     }
     assert.ok(gaps.some((gap) => gap.currentProficiency === 2), 'recorded proficiency must be preserved');
   } finally {
-    globalThis.fetch = previousFetch;
+    setGeminiClientForTesting(undefined);
     if (previousMock === undefined) delete process.env.AI_TEST_MOCK;
     else process.env.AI_TEST_MOCK = previousMock;
   }
@@ -336,13 +340,8 @@ test('Phase 9: mentor chat and interview preparation', async () => {
 test('Mentor does not persist an incomplete assistant response', async () => {
   const { token } = await registerStudent('IncompleteMentor');
   const previousMock = process.env.AI_TEST_MOCK;
-  const previousFetch = globalThis.fetch;
   process.env.AI_TEST_MOCK = 'false';
-  globalThis.fetch = async () => new Response(JSON.stringify({
-    done: true,
-    done_reason: 'length',
-    message: { content: 'A deliberately truncated answer' },
-  }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  installGeminiResponse('A deliberately truncated answer', 'MAX_TOKENS');
 
   try {
     const response = await request(app)
@@ -359,7 +358,7 @@ test('Mentor does not persist an incomplete assistant response', async () => {
     assert.equal(conversations.status, 200);
     assert.equal(conversations.body.data.conversations.length, 0);
   } finally {
-    globalThis.fetch = previousFetch;
+    setGeminiClientForTesting(undefined);
     if (previousMock === undefined) delete process.env.AI_TEST_MOCK;
     else process.env.AI_TEST_MOCK = previousMock;
   }

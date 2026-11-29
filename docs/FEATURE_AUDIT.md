@@ -1,51 +1,32 @@
 # CareerPilot AI feature audit
 
-Audit basis: static review of the existing frontend, API, Prisma schema, seed catalog and tests. No live PostgreSQL or Ollama result is inferred from source code.
+This audit describes the current source architecture and the previously implemented feature workflows. Automated AI fixtures verify application data flow, not live Gemini output.
 
-| Area | Initial status | Finding |
+| Area | Current implementation | Verification limits |
 |---|---|---|
-| Onboarding and student profile | PARTIAL | Registration collects names and credentials only. The editable profile lacks education level, target role, experience level and weekly study hours. |
-| Career discovery | PARTIAL | Saved recommendations, comparisons and server-computed compatibility scores exist. The small catalog omits sample-case skills and has no explicit target-role profile field. |
-| Skill assessment | PARTIAL | AI questions, private answer keys, backend scoring and history exist. Topic performance is shown, but calculated difficulty performance is hidden in the UI. |
-| Skill-gap analysis | PARTIAL | Readiness uses recorded profile proficiency and catalog requirements. Current catalog cannot express the supplied Full Stack Developer gaps. |
-| Learning roadmap | PARTIAL | 4/8/12/custom durations, saved tasks, task status and pause/resume exist. The form does not collect or send weekly hours, and profile preferences are not used. |
-| Project recommendations | PASS (static review) | Generated project detail, save/start, progress and completion paths are connected to persisted APIs. Runtime quality remains dependent on Ollama. |
-| Progress dashboard | PASS (static review) | Overview, skills, activity, trends, roadmap tasks and achievements are fetched from authenticated database APIs. |
-| AI mentor | PASS (static review) | Profile-grounded chat, conversation history, new conversations and deletion are connected; incomplete replies are rejected before persistence. |
-| Interview preparation | PASS (static review) | Role/category question generation, saved answers, server-side AI feedback and history are connected. Aggregate answer scores are computed by the server. |
-| Authentication and ownership | PASS (static review) | Registration/login, refresh rotation, protected feature APIs and owner-scoped reads/writes are implemented. |
-| Ollama and live inference | UNVERIFIED | Source config targets local Ollama. Prior project notes explicitly say live migrated-model inference was not run due to memory headroom. |
-| PostgreSQL integration and builds | UNVERIFIED | Existing tests/docs report earlier passes, but this audit has not yet run the suite or checked the local database. |
+| Onboarding and student profile | Registration and profile editing support education, skills, career interests, experience, target role and weekly study hours. | Browser interaction has not been manually exercised in this migration. |
+| Career discovery | Recommendations use the career catalog and profile context; fit scores are calculated by the server. | Live Gemini recommendation quality requires a configured key and a live request. |
+| Skill assessments | Generated questions keep answer keys private until submission; scoring and topic/difficulty summaries are server-side. | Automated fixture output does not establish live model quality. |
+| Skill-gap analysis | Requirements come from the verified skill catalog; proficiency is based on saved student data. | Live Gemini prose and explanation quality remain unverified until an API call is made. |
+| Learning roadmap | Plans use request or profile study-hour preferences, are validated and persisted with task state. | Live Gemini content has not been verified by fixture tests. |
+| Project recommendations | Suggestions are validated, persisted and connected to the start/progress/complete workflow. | Live Gemini project quality remains unverified. |
+| Progress dashboard | Metrics, activity, trends, skills, roadmap tasks and achievements use persisted database records. | Runtime requires the configured PostgreSQL instance. |
+| AI mentor | Chat uses optional student context, bounded conversation history and rejects incomplete responses before persistence. | Live Gemini replies remain unverified without a real API call. |
+| Interview preparation | Questions and evaluations are validated and saved; aggregate scores are calculated by the server. | Live Gemini questions and feedback remain unverified. |
+| Authentication and data ownership | Access and refresh flows, owner-scoped operations, request validation and safe errors are implemented. | Backend integration tests require a configured PostgreSQL database. |
+| Gemini integration | A centralized backend service calls Gemini through `@google/genai`; structured results pass existing Zod and domain checks. | Unit tests use mocked SDK responses. `GET /api/v1/health/ai` confirms configuration, not external reachability. |
+| Current checks | Backend type-check, backend build, 37/37 backend tests and frontend production build pass. | Live Gemini generation was not run because no API key was configured locally. |
+| PostgreSQL schema | The provider migration introduces no Prisma schema changes or database migration. | Database was not modified as part of this provider change. |
 
-## Implementation phases
+## Gemini service behavior
 
-1. Add missing student context with an additive PostgreSQL migration; capture and edit it in onboarding/profile; expand the catalog required by the supplied examples.
-2. Pass saved or entered study hours into roadmap generation and show difficulty-wise assessment results.
-3. Run targeted tests, TypeScript checks and builds; classify database/Ollama-dependent behavior from actual results.
+- API key is required by backend configuration and never returned to clients.
+- `gemini-3.8-flash` is the default model; `GEMINI_MODEL` selects another enabled model.
+- Text responses and JSON Schema-constrained responses use one centralized client.
+- Fenced JSON is supported, then output is parsed and validated against feature Zod schemas.
+- Empty, malformed, truncated, semantically inconsistent and provider-failure responses are errors; the application does not silently generate fallback AI content.
+- API keys, prompts and provider response bodies are not written to application logs.
 
-## Post-implementation verification
+## Remaining live verification
 
-| Area | Current status | Evidence / limitation |
-|---|---|---|
-| Onboarding and student profile | PASS | Registration and profile edit/load persist education, skills, career interests, experience, target role and weekly hours in PostgreSQL; API integration test and frontend build pass. Browser interaction was not manually exercised. |
-| Career discovery | PASS (test fixture) | Recommendation, server-side scores, save and comparison API flow passes. Live model selection and prose remain UNVERIFIED. |
-| Skill assessment | PASS (test fixture) | Hidden answer keys, backend scoring, topic/difficulty aggregates and history pass; live question generation remains UNVERIFIED. |
-| Skill-gap analysis | PASS (test fixture) | Expanded verified catalog produces the supplied Full Stack skill set; readiness is calculated from recorded proficiency. |
-| Learning roadmap | PASS (test fixture) | 12-week / 10-hour request, one task per week, task completion and persistence pass. Genuine Ollama roadmap content remains UNVERIFIED. |
-| Project recommendations | PASS (test fixture) | Recommendation and start/progress/complete lifecycle pass; repeated generated titles are rejected. |
-| Progress dashboard | PASS | PostgreSQL-backed task, project, skill, assessment, activity and achievement metrics pass; active project average progress is included. |
-| AI mentor and interviews | PASS (test fixture) | Context/history/evaluation paths pass; incomplete mentor output is rejected. Genuine Ollama replies/questions/feedback remain UNVERIFIED. |
-| Authentication and ownership | PASS | Authentication, refresh, ownership, validation and security tests pass. |
-| PostgreSQL migrations | PASS | Both additive migrations applied; Prisma reports schema up to date. Existing user rows were not removed. |
-| Backend and frontend builds | PASS | Backend TypeScript check/build and frontend production build pass. |
-| Local Ollama availability | PASS (availability only) | `llama3.1:8b` appears in `http://localhost:11434/api/tags`. No live generation was started. |
-| Automated suite | PASS | 37/37 tests pass. The original `tsx` runner failed before loading tests because `os.userInfo()` returned host `ENOMEM`; the backend test script now compiles and invokes Node's test runner on the emitted JavaScript. |
-
-The scenario tests use test-only AI fixtures (`NODE_ENV=test` and `AI_TEST_MOCK=true`). They verify data flow and persistence, not genuine model output. The [UnsaidTalks hackathon listing](https://unstop.com/hackathons/ai-powered-career-development-hackathon-unsaidtalks-education-1821954/amp) confirms career discovery, skill assessment/gap analysis, personalised roadmaps, projects and progress as core areas; the detailed three sample inputs in the user request were used for the scenario tests.
-
-The repeatable test command is:
-
-```powershell
-npm run test:server
-```
-
+Set a valid `GEMINI_API_KEY` in the backend environment, start the backend and exercise the AI features to verify the configured account's model access and generated content. The mocked unit and integration tests are not substitutes for this live check. Hosting configuration for Render and Vercel is documented in the README and remains a manual deployment step.

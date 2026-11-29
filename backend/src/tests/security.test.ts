@@ -1,3 +1,4 @@
+import './setup.js';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
@@ -207,9 +208,11 @@ test('Phase 1 health endpoints remain available', async () => {
   assert.equal(databaseHealth.status, 200);
   assert.equal(databaseHealth.body.data.connected, true);
 
-  const ollama = await request(app).get('/api/v1/health/ollama');
-  assert.ok(ollama.status === 200 || ollama.status === 503);
-  assert.equal(typeof ollama.body.data.configured, 'boolean');
+  const ai = await request(app).get('/api/v1/health/ai');
+  assert.equal(ai.status, 200);
+  assert.equal(ai.body.data.configured, true);
+  assert.equal(ai.body.data.provider, 'gemini');
+  assert.equal(Object.hasOwn(ai.body.data, 'apiKey'), false);
 
   const integrations = await request(app).get('/api/v1/health/integrations');
   assert.ok(integrations.status === 200 || integrations.status === 503);

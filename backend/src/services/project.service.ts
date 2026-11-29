@@ -1,6 +1,6 @@
 import { getPrismaClient } from '../config/database.js';
 import { AppError } from '../utils/app-error.js';
-import { generateStructured } from './ai-provider.js';
+import { generateStructured } from './gemini.js';
 import { buildStudentContext } from './profile-context.js';
 import { recordActivity, refreshAchievements } from './activity.service.js';
 import { projectListOutputSchema, type projectRecommendSchema } from '../schemas/project.schema.js';
@@ -91,7 +91,7 @@ export async function recommendProjects(userId: string, input: RecommendInput, s
       )),
     )
   ) {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'The local AI returned incomplete or mismatched project recommendations. Please retry.');
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Gemini returned incomplete or mismatched project recommendations. Please retry.');
   }
 
   const created = await database().$transaction(
