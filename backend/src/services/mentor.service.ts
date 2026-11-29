@@ -1,6 +1,6 @@
 import { getPrismaClient } from '../config/database.js';
 import { AppError } from '../utils/app-error.js';
-import { generateText } from './gemini.js';
+import { generateText } from './groq.js';
 import { buildStudentContext } from './profile-context.js';
 import type { mentorChatSchema } from '../schemas/mentor.schema.js';
 import type { z } from 'zod';
@@ -57,7 +57,7 @@ export async function chat(userId: string, input: ChatInput, signal?: AbortSigna
     signal,
   });
   if (reply.length < 20 || reply.length > 3000) {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Gemini returned an incomplete mentor response. Please retry.');
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Groq returned an incomplete mentor response. Please retry.');
   }
 
   const conversationId = await client.$transaction(async (transaction) => {

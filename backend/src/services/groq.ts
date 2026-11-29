@@ -1,4 +1,4 @@
-import { GoogleGenAI } from '@google/genai';
+import Groq from 'groq-sdk';
 import { createHash } from 'node:crypto';
 import { z, type ZodType } from 'zod';
 import { env } from '../config/env.js';
@@ -26,23 +26,18 @@ export interface AiTextOptions {
   signal?: AbortSignal;
 }
 
-interface GeminiGenerateConfig {
-  systemInstruction: string;
+interface GroqGenerateConfig {
+  model: string;
+  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
   temperature: number;
-  maxOutputTokens: number;
-  responseMimeType?: string;
-  responseJsonSchema?: Record<string, unknown>;
-  abortSignal: AbortSignal;
-  httpOptions: { timeout: number; retryOptions: { attempts: number } };
+  maxTokens: number;
+  responseFormat?: { type: 'json_object' | 'json_schema'; json_schema?: Record<string, unknown> };
+  timeout: number;
+  maxRetries: number;
+  signal?: AbortSignal;
 }
 
-interface GeminiResponse {
-  text?: string | null;
-  candidates?: Array<{ finishReason?: string | null }>;
-  promptFeedback?: { blockReason?: string | null };
-}
-
-interface GeminiDiagnostics {
+interface GroqDiagnostics {
   upstreamStatus?: number;
   providerCode?: string | number;
   providerStatus?: string;
@@ -53,46 +48,45 @@ interface GeminiDiagnostics {
   providerMessage?: string;
 }
 
-export interface GeminiClientLike {
-  models: {
-    generateContent(parameters: {
-      model: string;
-      contents: string;
-      config: GeminiGenerateConfig;
-    }): Promise<GeminiResponse>;
+export interface GroqClientLike {
+  chat: {
+    completions: {
+      create(config: GroqGenerateConfig): Promise<Groq.Chat.ChatCompletion>;
+    };
   };
 }
 
-let cachedClient: GeminiClientLike | undefined;
-let testClient: GeminiClientLike | undefined;
+let cachedClient: GroqClientLike | undefined;
+let testClient: GroqClientLike | undefined;
 
 const MAX_GENERATION_ATTEMPTS = 3;
 const RETRY_BASE_DELAY_MS = 250;
 const RETRY_MAX_DELAY_MS = 2000;
 
-interface GeminiRetryTestHooks {
+interface GroqRetryTestHooks {
   sleep?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
   random?: () => number;
 }
 
-let retryTestHooks: GeminiRetryTestHooks | undefined;
+let retryTestHooks: GroqRetryTestHooks | undefined;
 
-export function setGeminiClientForTesting(client: GeminiClientLike | undefined): void {
+export function setGroqClientForTesting(client: GroqClientLike | undefined): void {
   testClient = client;
   if (!client) cachedClient = undefined;
 }
 
-export function setGeminiRetryHooksForTesting(hooks: GeminiRetryTestHooks | undefined): void {
+export function setGroqRetryHooksForTesting(hooks: GroqRetryTestHooks | undefined): void {
   retryTestHooks = hooks;
 }
 
-function geminiClient(): GeminiClientLike {
+function groqClient(): GroqClientLike {
   if (testClient) return testClient;
   if (!cachedClient) {
-    cachedClient = new GoogleGenAI({
-      apiKey: env.geminiApiKey,
-      httpOptions: { retryOptions: { attempts: 1 } },
-    }) as unknown as GeminiClientLike;
+    cachedClient = new Groq({
+      apiKey: env.groqApiKey,
+      timeout: env.groqTimeoutMs,
+      maxRetries: env.groqMaxRetries,
+    }) as unknown as GroqClientLike;
   }
   return cachedClient;
 }
@@ -118,28 +112,28 @@ function recursivelyRestrictObjects(value: unknown): void {
   Object.values(value).forEach(recursivelyRestrictObjects);
 }
 
-export function toGeminiJsonSchema<T>(schema: ZodType<T>): Record<string, unknown> {
+export function toGroqJsonSchema<T>(schema: ZodType<T>): Record<string, unknown> {
   try {
     const jsonSchema = z.toJSONSchema(schema) as Record<string, unknown>;
     delete jsonSchema.$schema;
     recursivelyRestrictObjects(jsonSchema);
     return jsonSchema;
   } catch {
-    throw new AppError(500, 'AI_SCHEMA_UNSUPPORTED', 'The response schema cannot be sent to Gemini.');
+    throw new AppError(500, 'AI_SCHEMA_UNSUPPORTED', 'The response schema cannot be sent to Groq.');
   }
 }
 
 export function parseJsonResponse(text: string): unknown {
   const trimmed = text.trim();
   if (!trimmed) {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Gemini returned an empty response.');
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Groq returned an empty response.');
   }
 
   const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
   try {
     return JSON.parse(fenced?.[1] ?? trimmed) as unknown;
   } catch {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Gemini returned malformed JSON.');
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Groq returned malformed JSON.');
   }
 }
 
@@ -165,13 +159,13 @@ export async function runWithTimeout<T>(
         timeoutId = setTimeout(() => {
           timedOut = true;
           controller.abort();
-          reject(new AppError(504, 'AI_TIMEOUT', 'Gemini request took too long. Please try again.'));
+          reject(new AppError(504, 'AI_TIMEOUT', 'Groq request took too long. Please try again.'));
         }, timeoutMs);
       }),
     ]);
   } catch (error) {
     if (timedOut) {
-      throw new AppError(504, 'AI_TIMEOUT', 'Gemini request took too long. Please try again.');
+      throw new AppError(504, 'AI_TIMEOUT', 'Groq request took too long. Please try again.');
     }
     if (callerSignal?.aborted) {
       throw new AppError(499, 'AI_CANCELLED', 'The AI request was cancelled.');
@@ -277,15 +271,15 @@ function safeDiagnosticToken(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const token = value.trim();
   if (!token || token.length > 160 || !/^[A-Za-z0-9_./:-]+$/.test(token)) return undefined;
-  if (env.geminiApiKey && token.includes(env.geminiApiKey)) return undefined;
+  if (env.groqApiKey && token.includes(env.groqApiKey)) return undefined;
   return token;
 }
 
 function safeModelName(): string {
-  return env.geminiApiKey && env.geminiModel.includes(env.geminiApiKey) ? '[redacted]' : env.geminiModel;
+  return env.groqApiKey && env.groqModel.includes(env.groqApiKey) ? '[redacted]' : env.groqModel;
 }
 
-function geminiDiagnostics(error: unknown): GeminiDiagnostics {
+function groqDiagnostics(error: unknown): GroqDiagnostics {
   const body = parseProviderBody(error);
   const providerCodeValue = body?.code;
   const providerCode = typeof providerCodeValue === 'number'
@@ -324,7 +318,7 @@ function geminiDiagnostics(error: unknown): GeminiDiagnostics {
   };
 }
 
-function isRetryableGeminiFailure(diagnostics: GeminiDiagnostics): boolean {
+function isRetryableGroqFailure(diagnostics: GroqDiagnostics): boolean {
   if (diagnostics.upstreamStatus === 503) return true;
   if (diagnostics.upstreamStatus !== 429 || diagnostics.quotaExhausted) return false;
   return true;
@@ -333,11 +327,11 @@ function isRetryableGeminiFailure(diagnostics: GeminiDiagnostics): boolean {
 function logUpstreamFailure(
   task: string,
   model: string,
-  diagnostics: GeminiDiagnostics,
+  diagnostics: GroqDiagnostics,
   attempt: number,
   willRetry: boolean,
 ): void {
-  console.warn('[gemini] upstream request failed', {
+  console.warn('[groq] upstream request failed', {
     task,
     model,
     upstreamStatus: diagnostics.upstreamStatus ?? null,
@@ -351,55 +345,51 @@ function logUpstreamFailure(
   });
 }
 
-function mapGeminiError(error: unknown, diagnostics = geminiDiagnostics(error)): never {
+function mapGroqError(error: unknown, diagnostics = groqDiagnostics(error)): never {
   if (error instanceof AppError) throw error;
   const status = diagnostics.upstreamStatus;
   if ((status === 429 || status === 402) && diagnostics.quotaExhausted) {
     throw new AppError(
       status,
       'AI_QUOTA_EXHAUSTED',
-      'Gemini reports that the available quota for this project or model is exhausted. Check Google AI Studio usage, rate limits, and billing before retrying.',
+      'Groq reports that the available quota for this project or model is exhausted. Check Groq Console usage, rate limits, and billing before retrying.',
     );
   }
   if (status === 401 || status === 403) {
-    throw new AppError(503, 'AI_AUTH_FAILED', 'Gemini rejected the configured API credentials. Check the backend API key configuration.');
+    throw new AppError(503, 'AI_AUTH_FAILED', 'Groq rejected the configured API credentials. Check the backend API key configuration.');
   }
   if (status === 404) {
-    throw new AppError(503, 'AI_MODEL_UNAVAILABLE', 'The configured Gemini model is unavailable.');
+    throw new AppError(503, 'AI_MODEL_UNAVAILABLE', 'The configured Groq model is unavailable.');
   }
   if (status === 429) {
-    throw new AppError(429, 'AI_RATE_LIMITED', 'Gemini is still rate-limiting requests. Please wait before retrying; if this continues, review the project quota and billing.');
+    throw new AppError(429, 'AI_RATE_LIMITED', 'Groq is still rate-limiting requests. Please wait before retrying; if this continues, review the project quota and billing.');
   }
   if (status === 400) {
-    throw new AppError(502, 'AI_BAD_REQUEST', 'Gemini rejected the generation request.');
+    throw new AppError(502, 'AI_BAD_REQUEST', 'Groq rejected the generation request.');
   }
   if (status === 408) {
-    throw new AppError(504, 'AI_TIMEOUT', 'Gemini request took too long. Please try again.');
+    throw new AppError(504, 'AI_TIMEOUT', 'Groq request took too long. Please try again.');
   }
-  throw new AppError(503, 'AI_UNAVAILABLE', 'Gemini is temporarily unavailable. Please try again.');
+  throw new AppError(503, 'AI_UNAVAILABLE', 'Groq is temporarily unavailable. Please try again.');
 }
 
-function readResponseText(response: GeminiResponse): string {
-  if (response.promptFeedback?.blockReason) {
-    throw new AppError(502, 'AI_CONTENT_BLOCKED', 'Gemini could not complete this request. Please revise it and try again.');
+function readResponseText(completion: Groq.Chat.ChatCompletion): string {
+  const choice = completion.choices?.[0];
+  if (!choice?.message?.content) {
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Groq returned an empty response.');
   }
 
-  const finishReason = response.candidates?.[0]?.finishReason?.toUpperCase();
-  if (finishReason === 'MAX_TOKENS') {
-    throw new AppError(502, 'AI_TOKEN_LIMIT', 'Gemini reached its response limit before finishing. Please try a shorter request.');
+  const finishReason = choice.finish_reason?.toUpperCase();
+  if (finishReason === 'LENGTH' || finishReason === 'MAX_TOKENS') {
+    throw new AppError(502, 'AI_TOKEN_LIMIT', 'Groq reached its response limit before finishing. Please try a shorter request.');
   }
-  if (finishReason && !['STOP', 'FINISH_REASON_UNSPECIFIED'].includes(finishReason)) {
-    throw new AppError(502, 'AI_INCOMPLETE_RESPONSE', 'Gemini did not finish its response. Please retry.');
+  if (finishReason && !['STOP', 'END_TURN'].includes(finishReason)) {
+    throw new AppError(502, 'AI_INCOMPLETE_RESPONSE', 'Groq did not finish its response. Please retry.');
   }
 
-  let text: string | null | undefined;
-  try {
-    text = response.text;
-  } catch {
-    text = undefined;
-  }
+  const text = choice.message.content;
   if (typeof text !== 'string' || !text.trim()) {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Gemini returned an empty response.');
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Groq returned an empty response.');
   }
   return text;
 }
@@ -425,7 +415,7 @@ const inFlightGenerations = new Map<string, InFlightGeneration>();
 
 function generationKey(options: RequestGenerationOptions): string {
   return createHash('sha256').update(JSON.stringify({
-    model: env.geminiModel,
+    model: env.groqModel,
     task: options.task,
     system: options.system,
     prompt: options.prompt,
@@ -469,25 +459,43 @@ async function performGenerationWithRetry(
   for (let attempt = 1; attempt <= MAX_GENERATION_ATTEMPTS; attempt += 1) {
     if (signal.aborted) throw new AppError(499, 'AI_CANCELLED', 'The AI request was cancelled.');
     const remainingMs = options.timeoutMs - (performance.now() - startedAt);
-    if (remainingMs <= 0) throw new AppError(504, 'AI_TIMEOUT', 'Gemini request took too long. Please try again.');
+    if (remainingMs <= 0) throw new AppError(504, 'AI_TIMEOUT', 'Groq request took too long. Please try again.');
 
     try {
-      const response = await runWithTimeout((abortSignal) => geminiClient().models.generateContent({
-        model: env.geminiModel,
-        contents: options.prompt,
-        config: {
-          systemInstruction: options.system,
-          temperature: 0.2,
-          maxOutputTokens: options.numPredict,
-          ...(options.jsonSchema
-            ? { responseMimeType: 'application/json', responseJsonSchema: options.jsonSchema }
-            : {}),
-          abortSignal,
-          httpOptions: { timeout: remainingMs, retryOptions: { attempts: 1 } },
-        },
-      }), remainingMs, signal);
-      const text = readResponseText(response);
-      console.info('[gemini] generation succeeded', {
+      const messages = [
+        { role: 'system' as const, content: options.system },
+        { role: 'user' as const, content: options.prompt },
+      ];
+
+      const config: GroqGenerateConfig = {
+        model: env.groqModel,
+        messages,
+        temperature: 0.2,
+        maxTokens: options.numPredict,
+        timeout: remainingMs,
+        maxRetries: 0,
+        signal: options.signal,
+      };
+
+      if (options.jsonSchema) {
+        config.responseFormat = {
+          type: 'json_schema',
+          json_schema: {
+            name: 'structured_output',
+            schema: options.jsonSchema,
+            strict: true,
+          },
+        };
+      }
+
+      const completion = await runWithTimeout(
+        (abortSignal) => groqClient().chat.completions.create({ ...config, signal: abortSignal }),
+        remainingMs,
+        signal,
+      );
+
+      const text = readResponseText(completion);
+      console.info('[groq] generation succeeded', {
         task: options.task,
         model: safeModelName(),
         attempts: attempt,
@@ -496,18 +504,18 @@ async function performGenerationWithRetry(
       return text;
     } catch (error) {
       if (error instanceof AppError) throw error;
-      const diagnostics = geminiDiagnostics(error);
-      const retryable = isRetryableGeminiFailure(diagnostics);
+      const diagnostics = groqDiagnostics(error);
+      const retryable = isRetryableGroqFailure(diagnostics);
       const delayMs = retryDelayMs(attempt, diagnostics.retryAfterMs);
       const timeLeftMs = options.timeoutMs - (performance.now() - startedAt);
       const willRetry = retryable && attempt < MAX_GENERATION_ATTEMPTS && delayMs < timeLeftMs;
       logUpstreamFailure(options.task, safeModelName(), diagnostics, attempt, willRetry);
-      if (!willRetry) mapGeminiError(error, diagnostics);
+      if (!willRetry) mapGroqError(error, diagnostics);
       await delayWithAbort(delayMs, signal);
     }
   }
 
-  throw new AppError(503, 'AI_UNAVAILABLE', 'Gemini is temporarily unavailable. Please try again.');
+  throw new AppError(503, 'AI_UNAVAILABLE', 'Groq is temporarily unavailable. Please try again.');
 }
 
 function waitForInFlightGeneration(entry: InFlightGeneration, signal?: AbortSignal): Promise<string> {
@@ -568,7 +576,7 @@ export async function generateStructured<T>(options: AiGenerationOptions<T>): Pr
     return parsed.data;
   }
 
-  const jsonSchema = toGeminiJsonSchema(options.schema);
+  const jsonSchema = toGroqJsonSchema(options.schema);
   const inferenceStartedAt = performance.now();
   const result = await requestGeneration({
     task: options.task,
@@ -593,7 +601,7 @@ export async function generateStructured<T>(options: AiGenerationOptions<T>): Pr
   const parsed = options.schema.safeParse(raw);
   options.onTiming?.('validation', performance.now() - validationStartedAt);
   if (!parsed.success) {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Gemini response did not match the required format.');
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Groq response did not match the required format.');
   }
   return parsed.data;
 }
@@ -613,7 +621,7 @@ export async function generateText(options: AiTextOptions): Promise<string> {
 }
 
 export function getAiConfiguration(): { configured: boolean; provider: string; model: string } {
-  return { configured: Boolean(env.geminiApiKey), provider: 'gemini', model: env.geminiModel };
+  return { configured: Boolean(env.groqApiKey), provider: 'groq', model: env.groqModel };
 }
 
 export function checkAiHealth(): { configured: boolean; provider: string; model: string } {

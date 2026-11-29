@@ -211,7 +211,7 @@ test('Phase 1 health endpoints remain available', async () => {
   const ai = await request(app).get('/api/v1/health/ai');
   assert.equal(ai.status, 200);
   assert.equal(ai.body.data.configured, true);
-  assert.equal(ai.body.data.provider, 'gemini');
+  assert.equal(ai.body.data.provider, 'groq');
   assert.equal(Object.hasOwn(ai.body.data, 'apiKey'), false);
 
   const integrations = await request(app).get('/api/v1/health/integrations');

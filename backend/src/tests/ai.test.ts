@@ -5,7 +5,7 @@ import test from 'node:test';
 import request from 'supertest';
 import { app } from '../app.js';
 import { getPrismaClient } from '../config/database.js';
-import { setGeminiClientForTesting } from '../services/gemini.js';
+import { setGroqClientForTesting } from '../services/groq.js';
 
 const prisma = getPrismaClient();
 if (!prisma) throw new Error('AI tests require DATABASE_URL.');
@@ -13,10 +13,18 @@ if (!prisma) throw new Error('AI tests require DATABASE_URL.');
 const password = 'Test-only-password-9';
 const createdEmails: string[] = [];
 
-function installGeminiResponse(text: string, finishReason = 'STOP'): void {
-  setGeminiClientForTesting({
-    models: {
-      generateContent: async () => ({ text, candidates: [{ finishReason }] }),
+function installGroqResponse(text: string, finishReason: 'stop' | 'length' = 'stop'): void {
+  setGroqClientForTesting({
+    chat: {
+      completions: {
+        create: async () => ({
+          id: 'test-completion-id',
+          created: Math.floor(Date.now() / 1000),
+          model: 'openai/gpt-oss-20b',
+          object: 'chat.completion',
+          choices: [{ index: 0, message: { content: text, role: 'assistant' }, finish_reason: finishReason, logprobs: null }],
+        }),
+      },
     },
   });
 }
@@ -79,18 +87,20 @@ test('Phase 3: career discovery, compare and interests', async () => {
 
   const previousMock = process.env.AI_TEST_MOCK;
   process.env.AI_TEST_MOCK = 'false';
-  setGeminiClientForTesting({
-    models: {
-      generateContent: async () => {
-        const error = new Error('Quota exhausted for this model.') as Error & { status: number; error: unknown };
-        error.status = 429;
-        error.error = { error: {
-          code: 429,
-          status: 'RESOURCE_EXHAUSTED',
-          message: 'Quota exhausted for this model.',
-          details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'QUOTA_EXHAUSTED' }],
-        } };
-        throw error;
+  setGroqClientForTesting({
+    chat: {
+      completions: {
+        create: async () => {
+          const error = new Error('Quota exhausted for this model.') as Error & { status: number; error: unknown };
+          error.status = 429;
+          error.error = { error: {
+            code: 429,
+            status: 'rate_limit_exceeded',
+            message: 'Quota exhausted for this model.',
+            details: [{ reason: 'QUOTA_EXHAUSTED' }],
+          } };
+          throw error;
+        },
       },
     },
   });
@@ -106,7 +116,7 @@ test('Phase 3: career discovery, compare and interests', async () => {
     assert.match(response.body.message, /quota.*exhausted/i);
     assert.equal(response.body.data, undefined);
   } finally {
-    setGeminiClientForTesting(undefined);
+    setGroqClientForTesting(undefined);
     if (previousMock === undefined) delete process.env.AI_TEST_MOCK;
     else process.env.AI_TEST_MOCK = previousMock;
   }
@@ -186,7 +196,7 @@ test('Phase 5: skill-gap analysis and refresh', async () => {
 
   const previousMock = process.env.AI_TEST_MOCK;
   process.env.AI_TEST_MOCK = 'false';
-  installGeminiResponse(JSON.stringify({
+  installGroqResponse(JSON.stringify({
       summary: 'The model returned only two of the verified requirements for this career path.',
       gaps: [
         { skillName: 'React', requiredProficiency: 3, reason: 'React is a core frontend framework used to build user interfaces.', resources: ['Build a small React app.'] },
@@ -205,7 +215,7 @@ test('Phase 5: skill-gap analysis and refresh', async () => {
     }
     assert.ok(gaps.some((gap) => gap.currentProficiency === 2), 'recorded proficiency must be preserved');
   } finally {
-    setGeminiClientForTesting(undefined);
+    setGroqClientForTesting(undefined);
     if (previousMock === undefined) delete process.env.AI_TEST_MOCK;
     else process.env.AI_TEST_MOCK = previousMock;
   }
@@ -375,7 +385,7 @@ test('Mentor does not persist an incomplete assistant response', async () => {
   const { token } = await registerStudent('IncompleteMentor');
   const previousMock = process.env.AI_TEST_MOCK;
   process.env.AI_TEST_MOCK = 'false';
-  installGeminiResponse('A deliberately truncated answer', 'MAX_TOKENS');
+  installGroqResponse('A deliberately truncated answer', 'length');
 
   try {
     const response = await request(app)
@@ -392,7 +402,7 @@ test('Mentor does not persist an incomplete assistant response', async () => {
     assert.equal(conversations.status, 200);
     assert.equal(conversations.body.data.conversations.length, 0);
   } finally {
-    setGeminiClientForTesting(undefined);
+    setGroqClientForTesting(undefined);
     if (previousMock === undefined) delete process.env.AI_TEST_MOCK;
     else process.env.AI_TEST_MOCK = previousMock;
   }

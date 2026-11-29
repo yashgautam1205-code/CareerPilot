@@ -12,10 +12,9 @@
     "prisma:migrate": "prisma migrate dev --schema prisma/schema.prisma",
     "prisma:studio": "prisma studio --schema prisma/schema.prisma",
     "prisma:seed": "prisma db seed --schema prisma/schema.prisma",
-    "test": "tsc -p tsconfig.json && node --test --test-concurrency=1 dist/tests/phase2.integration.test.js dist/tests/security.test.js dist/tests/rate-limit.test.js dist/tests/ai.test.js dist/tests/e2e.test.js dist/tests/gemini-unit.test.js"
+    "test": "tsc -p tsconfig.json && node --test --test-concurrency=1 dist/tests/phase2.integration.test.js dist/tests/security.test.js dist/tests/rate-limit.test.js dist/tests/ai.test.js dist/tests/e2e.test.js dist/tests/groq-unit.test.js"
   },
   "dependencies": {
-    "@google/genai": "^3.6.1",
     "@prisma/client": "^6.19.0",
     "bcryptjs": "^3.0.3",
     "cookie-parser": "^1.4.7",
@@ -23,6 +22,7 @@
     "dotenv": "^16.6.1",
     "express": "^4.22.3",
     "express-rate-limit": "^8.7.5",
+    "groq-sdk": "^1.2.1",
     "helmet": "^8.3.0",
     "jose": "^6.2.18",
     "zod": "^4.6.7"

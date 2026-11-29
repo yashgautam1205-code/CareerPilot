@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { connectDatabase } from '../config/database.js';
-import { checkAiHealth } from '../services/gemini.js';
+import { checkAiHealth } from '../services/groq.js';
 
 export const healthRouter = Router();
 
@@ -33,7 +33,7 @@ healthRouter.get('/ai', (_req, res) => {
   const status = checkAiHealth();
   res.status(status.configured ? 200 : 503).json({
     success: status.configured,
-    message: status.configured ? 'Gemini is configured' : 'Gemini is not configured',
+    message: status.configured ? 'Groq is configured' : 'Groq is not configured',
     data: {
       configured: status.configured,
       provider: status.provider,
