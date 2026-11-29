@@ -13,26 +13,30 @@ function parseAiProvider(value: string | undefined): 'ollama' {
   return provider;
 }
 
-function parseOllamaBaseUrl(value: string | undefined): string {
+export function parseOllamaBaseUrl(value: string | undefined): string {
   const configured = value?.trim() || 'http://localhost:11434';
   let url: URL;
   try {
     url = new URL(configured);
   } catch {
-    throw new Error('OLLAMA_BASE_URL must be a valid local HTTP URL.');
+    throw new Error('OLLAMA_BASE_URL must be a valid URL.');
   }
 
   const localHosts = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+  const isLocalHost = localHosts.has(url.hostname.toLowerCase());
   if (
-    url.protocol !== 'http:'
-    || !localHosts.has(url.hostname.toLowerCase())
-    || url.username
+    url.username
     || url.password
     || url.pathname !== '/'
     || url.search
     || url.hash
   ) {
-    throw new Error('OLLAMA_BASE_URL must point to a local Ollama HTTP service.');
+    throw new Error('OLLAMA_BASE_URL must not contain credentials, a path, a query, or a fragment.');
+  }
+
+  const isAllowedProtocol = (url.protocol === 'http:' && isLocalHost) || url.protocol === 'https:';
+  if (!isAllowedProtocol) {
+    throw new Error('OLLAMA_BASE_URL must be a local HTTP URL or an HTTPS tunnel URL.');
   }
   return url.origin;
 }
@@ -53,5 +57,7 @@ export const env = {
   ollamaModel: process.env.OLLAMA_MODEL?.trim() || 'llama3.1:8b',
   ollamaKeepAlive: process.env.OLLAMA_KEEP_ALIVE?.trim() || '30s',
   ollamaNumCtx: parseOllamaContext(process.env.OLLAMA_NUM_CTX),
+  ollamaAccessClientId: process.env.OLLAMA_ACCESS_CLIENT_ID?.trim() || undefined,
+  ollamaAccessClientSecret: process.env.OLLAMA_ACCESS_CLIENT_SECRET?.trim() || undefined,
   isProduction: (process.env.NODE_ENV ?? 'development') === 'production',
 };

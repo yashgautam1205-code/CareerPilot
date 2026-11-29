@@ -3,6 +3,7 @@ import test from 'node:test';
 import { z } from 'zod';
 import { AppError } from '../utils/app-error.js';
 import {
+  buildOllamaHeaders,
   generateStructured,
   generateText,
   getOllamaStatus,
@@ -10,6 +11,7 @@ import {
   runWithTimeout,
   toOllamaJsonSchema,
 } from '../services/ollama.js';
+import { parseOllamaBaseUrl } from '../config/env.js';
 
 const originalFetch = globalThis.fetch;
 
@@ -208,4 +210,35 @@ test('health reports whether Ollama is reachable and the configured model is ins
   const status = await getOllamaStatus();
   assert.equal(status.reachable, true);
   assert.equal(status.modelAvailable, true);
+});
+
+test('Ollama base URL accepts HTTPS tunnels and local HTTP but rejects unsafe values', () => {
+  assert.equal(parseOllamaBaseUrl('https://ollama.example.com'), 'https://ollama.example.com');
+  assert.equal(parseOllamaBaseUrl('http://localhost:11434'), 'http://localhost:11434');
+  assert.equal(parseOllamaBaseUrl('http://127.0.0.1:11434'), 'http://127.0.0.1:11434');
+  assert.throws(() => parseOllamaBaseUrl('http://example.com:11434'));
+  assert.throws(() => parseOllamaBaseUrl('ftp://localhost:11434'));
+  assert.throws(() => parseOllamaBaseUrl('https://user:pass@ollama.example.com'));
+  assert.throws(() => parseOllamaBaseUrl('https://ollama.example.com/path'));
+  assert.throws(() => parseOllamaBaseUrl('not a url'));
+});
+
+test('Cloudflare Access headers are added only when both token values are present', () => {
+  const withToken = buildOllamaHeaders('test-client-id', 'test-client-secret');
+  assert.equal(withToken['CF-Access-Client-Id'], 'test-client-id');
+  assert.equal(withToken['CF-Access-Client-Secret'], 'test-client-secret');
+  const withoutToken = buildOllamaHeaders(undefined, undefined);
+  assert.equal(Object.hasOwn(withoutToken, 'CF-Access-Client-Id'), false);
+  assert.equal(Object.hasOwn(withoutToken, 'CF-Access-Client-Secret'), false);
+});
+
+test('upstream 401/403 map to a safe auth error without leaking details', async () => {
+  installFetch(async () => new Response('{"error":"bad token details"}', { status: 403 }));
+  await assert.rejects(
+    generateText({ task: 'auth-failure', system: 'Be concise.', prompt: 'Reply.', numPredict: 20 }),
+    (error: unknown) =>
+      error instanceof AppError
+      && error.code === 'AI_AUTH_FAILED'
+      && !error.message.includes('bad token'),
+  );
 });

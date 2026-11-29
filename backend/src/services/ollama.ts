@@ -51,6 +51,22 @@ interface ChatResult {
 
 let generationActive = false;
 
+export function buildOllamaHeaders(clientId?: string, clientSecret?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  };
+  if (clientId && clientSecret) {
+    headers['CF-Access-Client-Id'] = clientId;
+    headers['CF-Access-Client-Secret'] = clientSecret;
+  }
+  return headers;
+}
+
+function ollamaHeaders(): Record<string, string> {
+  return buildOllamaHeaders(env.ollamaAccessClientId, env.ollamaAccessClientSecret);
+}
+
 function isTestMockEnabled(): boolean {
   return env.nodeEnv === 'test' && process.env.AI_TEST_MOCK === 'true';
 }
@@ -140,6 +156,9 @@ export async function runWithTimeout<T>(
 function mapOllamaError(error: unknown): never {
   if (error instanceof AppError) throw error;
   const status = isRecord(error) && typeof error.status === 'number' ? error.status : undefined;
+  if (status === 401 || status === 403) {
+    throw new AppError(503, 'AI_AUTH_FAILED', 'The local AI service rejected the request credentials.');
+  }
   if (status === 404) {
     throw new AppError(503, 'AI_MODEL_UNAVAILABLE', 'The configured local AI model is not available.');
   }
@@ -150,6 +169,9 @@ function mapOllamaError(error: unknown): never {
 }
 
 function upstreamStatusError(status: number): AppError {
+  if (status === 401 || status === 403) {
+    return new AppError(503, 'AI_AUTH_FAILED', 'The local AI service rejected the request credentials.');
+  }
   if (status === 404) {
     return new AppError(503, 'AI_MODEL_UNAVAILABLE', 'The configured local AI model is not available.');
   }
@@ -223,7 +245,7 @@ async function requestChat(options: {
       try {
         response = await fetch(url, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          headers: ollamaHeaders(),
           body: JSON.stringify({
             model: env.ollamaModel,
             messages: [
@@ -347,8 +369,8 @@ export async function getOllamaStatus(): Promise<OllamaStatus> {
   const url = new URL('api/tags', `${env.ollamaBaseUrl}/`);
   try {
     const response = await runWithTimeout(
-      (signal) => fetch(url, { signal }),
-      1500,
+      (signal) => fetch(url, { signal, headers: ollamaHeaders() }),
+      5000,
     );
     if (!response.ok) {
       return { configured: true, reachable: false, modelAvailable: false, model: env.ollamaModel };
