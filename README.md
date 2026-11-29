@@ -2,6 +2,11 @@
 
 CareerPilot AI is a full-stack career development platform for students. It combines a React 19 and TypeScript frontend with a Node.js, Express and TypeScript API, PostgreSQL 18, Prisma 6.19 and Groq.
 
+## 🚀 Project Links
+
+- **Live Application:** [CareerPilot AI](https://career-pilot-mauve.vercel.app/)
+- **Project Demo Video:** [Watch Demo on Google Drive](https://drive.google.com/drive/folders/1OfXwT3IRvxa8SPYZJO3SJKwzSs3rAPHA?usp=sharing)
+
 ## Architecture
 
 ```text
