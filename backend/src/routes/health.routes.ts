@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { connectDatabase } from '../config/database.js';
-import { checkAiHealth } from '../services/openrouter.js';
+import { checkAiHealth } from '../services/gemini.js';
 
 export const healthRouter = Router();
 
@@ -33,7 +33,7 @@ healthRouter.get('/ai', (_req, res) => {
   const status = checkAiHealth();
   res.status(status.configured ? 200 : 503).json({
     success: status.configured,
-    message: status.configured ? 'OpenRouter is configured' : 'OpenRouter is not configured',
+    message: status.configured ? 'Gemini is configured' : 'Gemini is not configured',
     data: {
       configured: status.configured,
       provider: status.provider,

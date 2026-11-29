@@ -1,7 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { getPrismaClient } from '../config/database.js';
 import { AppError } from '../utils/app-error.js';
-import { generateStructured } from './openrouter.js';
+import { generateStructured } from './gemini.js';
 import { buildStudentContext } from './profile-context.js';
 import {
   INTERVIEW_CATEGORIES,
@@ -60,7 +60,7 @@ export async function startInterview(userId: string, input: StartInput, signal?:
     )
     || new Set(output.questions.map((question) => question.prompt.trim().toLowerCase())).size !== output.questions.length
   ) {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter generated incomplete or inconsistent interview questions. Please retry.');
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Gemini generated incomplete or inconsistent interview questions. Please retry.');
   }
 
   const session = await database().interviewSession.create({
@@ -156,7 +156,7 @@ export async function evaluateInterview(userId: string, sessionId: string, signa
   const seenQuestionIds = new Set<string>();
   const evaluations = draft.evaluations.map((evaluation) => {
     if (!expectedQuestionIds.has(evaluation.questionId) || seenQuestionIds.has(evaluation.questionId)) {
-      throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter evaluated an unknown or duplicate interview question.');
+      throw new AppError(502, 'AI_INVALID_RESPONSE', 'Gemini evaluated an unknown or duplicate interview question.');
     }
     seenQuestionIds.add(evaluation.questionId);
     const score = Math.round((
@@ -169,11 +169,11 @@ export async function evaluateInterview(userId: string, sessionId: string, signa
     return { ...evaluation, score };
   });
   if (seenQuestionIds.size !== expectedQuestionIds.size) {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter omitted one or more interview answers.');
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Gemini omitted one or more interview answers.');
   }
   const output = interviewEvaluationOutputSchema.safeParse({ evaluations });
   if (!output.success) {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter evaluation did not match the required format.');
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Gemini evaluation did not match the required format.');
   }
 
   await client.$transaction(async (transaction) => {

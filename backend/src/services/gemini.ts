@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { z, type ZodType } from 'zod';
 import { env } from '../config/env.js';
 import { AppError } from '../utils/app-error.js';
+import { GoogleGenAI } from '@google/genai';
 
 export interface AiGenerationOptions<T> {
   task: string;
@@ -25,138 +26,28 @@ export interface AiTextOptions {
   signal?: AbortSignal;
 }
 
-interface OpenRouterGenerateConfig {
-  model: string;
-  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
-  temperature: number;
-  max_tokens: number;
-  response_format?: { type: 'json_object' | 'json_schema'; json_schema?: Record<string, unknown> };
-  timeout: number;
-  signal?: AbortSignal;
-}
-
-interface OpenRouterDiagnostics {
-  upstreamStatus?: number;
-  providerCode?: string | number;
-  providerStatus?: string;
-  reason?: string;
-  retryAfterMs?: number;
-  quotaExhausted: boolean;
-  providerMessage?: string;
-  requestId?: string;
-}
-
-export interface OpenRouterClientLike {
-  chat: {
-    completions: {
-      create(config: OpenRouterGenerateConfig): Promise<OpenRouterChatCompletion>;
-    };
-  };
-}
-
-interface OpenRouterChatCompletion {
-  id: string;
-  choices: Array<{
-    index: number;
-    message: { role: string; content: string | null };
-    finish_reason: string | null;
-  }>;
-  model: string;
-  usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
-}
-
-let cachedClient: OpenRouterClientLike | undefined;
-let testClient: OpenRouterClientLike | undefined;
-
 const MAX_GENERATION_ATTEMPTS = 3;
 const RETRY_BASE_DELAY_MS = 250;
 const RETRY_MAX_DELAY_MS = 2000;
 
-interface OpenRouterRetryTestHooks {
+interface GeminiRetryTestHooks {
   sleep?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
   random?: () => number;
 }
 
-let retryTestHooks: OpenRouterRetryTestHooks | undefined;
+let retryTestHooks: GeminiRetryTestHooks | undefined;
 
-export function setOpenRouterClientForTesting(client: OpenRouterClientLike | undefined): void {
-  testClient = client;
-  if (!client) cachedClient = undefined;
-}
-
-export function setOpenRouterRetryHooksForTesting(hooks: OpenRouterRetryTestHooks | undefined): void {
+export function setGeminiRetryHooksForTesting(hooks: GeminiRetryTestHooks | undefined): void {
   retryTestHooks = hooks;
 }
 
-function openRouterClient(): OpenRouterClientLike {
-  if (testClient) return testClient;
+let cachedClient: GoogleGenAI | undefined;
+
+function geminiClient(): GoogleGenAI {
   if (!cachedClient) {
-    cachedClient = createOpenRouterClient();
+    cachedClient = new GoogleGenAI({ apiKey: env.geminiApiKey });
   }
   return cachedClient;
-}
-
-function createOpenRouterClient(): OpenRouterClientLike {
-  return {
-    chat: {
-      completions: {
-        async create(config: OpenRouterGenerateConfig): Promise<OpenRouterChatCompletion> {
-          const { signal, timeout, ...body } = config;
-          const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), timeout);
-          if (signal) {
-            signal.addEventListener('abort', () => controller.abort(), { once: true });
-          }
-
-          try {
-            const headers: Record<string, string> = {
-              'Authorization': `Bearer ${env.openRouterApiKey}`,
-              'Content-Type': 'application/json',
-            };
-            if (env.openRouterSiteUrl) headers['HTTP-Referer'] = env.openRouterSiteUrl;
-            if (env.openRouterAppName) headers['X-OpenRouter-Title'] = env.openRouterAppName;
-
-            const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-              method: 'POST',
-              headers,
-              body: JSON.stringify(body),
-              signal: controller.signal,
-            });
-
-            const responseText = await response.text();
-            let data: unknown;
-            try {
-              data = JSON.parse(responseText);
-            } catch {
-              throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter returned non-JSON response.');
-            }
-
-            if (!response.ok) {
-              const error: Error & { status?: number; error?: unknown; headers?: Headers } = new Error(
-                `OpenRouter API error: ${response.status} ${response.statusText}`
-              );
-              error.status = response.status;
-              error.error = data;
-              error.headers = response.headers;
-              throw error;
-            }
-
-            const completion = data as OpenRouterChatCompletion;
-            if (!completion.choices || !completion.choices.length || !completion.choices[0].message?.content) {
-              throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter returned an empty response.');
-            }
-
-            return completion;
-          } finally {
-            clearTimeout(timeoutId);
-            if (signal) {
-              signal.removeEventListener('abort', () => controller.abort());
-            }
-          }
-        },
-      },
-    },
-  };
 }
 
 function isTestMockEnabled(): boolean {
@@ -180,28 +71,28 @@ function recursivelyRestrictObjects(value: unknown): void {
   Object.values(value).forEach(recursivelyRestrictObjects);
 }
 
-export function toOpenRouterJsonSchema<T>(schema: ZodType<T>): Record<string, unknown> {
+export function toGeminiJsonSchema<T>(schema: ZodType<T>): Record<string, unknown> {
   try {
     const jsonSchema = z.toJSONSchema(schema) as Record<string, unknown>;
     delete jsonSchema.$schema;
     recursivelyRestrictObjects(jsonSchema);
     return jsonSchema;
   } catch {
-    throw new AppError(500, 'AI_SCHEMA_UNSUPPORTED', 'The response schema cannot be sent to OpenRouter.');
+    throw new AppError(500, 'AI_SCHEMA_UNSUPPORTED', 'The response schema cannot be sent to Gemini.');
   }
 }
 
 export function parseJsonResponse(text: string): unknown {
   const trimmed = text.trim();
   if (!trimmed) {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter returned an empty response.');
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Gemini returned an empty response.');
   }
 
   const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
   try {
     return JSON.parse(fenced?.[1] ?? trimmed) as unknown;
   } catch {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter returned malformed JSON.');
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Gemini returned malformed JSON.');
   }
 }
 
@@ -227,13 +118,13 @@ export async function runWithTimeout<T>(
         timeoutId = setTimeout(() => {
           timedOut = true;
           controller.abort();
-          reject(new AppError(504, 'AI_TIMEOUT', 'OpenRouter request took too long. Please try again.'));
+          reject(new AppError(504, 'AI_TIMEOUT', 'Gemini request took too long. Please try again.'));
         }, timeoutMs);
       }),
     ]);
   } catch (error) {
     if (timedOut) {
-      throw new AppError(504, 'AI_TIMEOUT', 'OpenRouter request took too long. Please try again.');
+      throw new AppError(504, 'AI_TIMEOUT', 'Gemini request took too long. Please try again.');
     }
     if (callerSignal?.aborted) {
       throw new AppError(499, 'AI_CANCELLED', 'The AI request was cancelled.');
@@ -259,29 +150,6 @@ function parseRetryAfter(value: unknown, now = Date.now()): number | undefined {
   if (/^\d+(?:\.\d+)?$/.test(trimmed)) return Math.ceil(Number(trimmed) * 1000);
   const date = Date.parse(trimmed);
   return Number.isNaN(date) ? undefined : Math.max(0, date - now);
-}
-
-function parseProviderBody(error: unknown): Record<string, unknown> | undefined {
-  if (!isRecord(error)) return undefined;
-  const candidates: unknown[] = [error.error, error.body];
-  if (typeof error.message === 'string') {
-    const jsonStart = error.message.indexOf('{');
-    if (jsonStart >= 0) candidates.push(error.message.slice(jsonStart));
-  }
-
-  for (const candidate of candidates) {
-    let parsed = candidate;
-    if (typeof parsed === 'string') {
-      try {
-        parsed = JSON.parse(parsed) as unknown;
-      } catch {
-        continue;
-      }
-    }
-    if (!isRecord(parsed)) continue;
-    return isRecord(parsed.error) ? parsed.error : parsed;
-  }
-  return undefined;
 }
 
 function parseRetryDelay(value: unknown): number | undefined {
@@ -339,16 +207,23 @@ function safeDiagnosticToken(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const token = value.trim();
   if (!token || token.length > 160 || !/^[A-Za-z0-9_./:-]+$/.test(token)) return undefined;
-  if (env.openRouterApiKey && token.includes(env.openRouterApiKey)) return undefined;
+  if (env.geminiApiKey && token.includes(env.geminiApiKey)) return undefined;
   return token;
 }
 
-function safeModelName(): string {
-  return env.openRouterApiKey && env.openRouterModel.includes(env.openRouterApiKey) ? '[redacted]' : env.openRouterModel;
+interface GeminiDiagnostics {
+  upstreamStatus?: number;
+  providerCode?: string | number;
+  providerStatus?: string;
+  reason?: string;
+  retryAfterMs?: number;
+  quotaExhausted: boolean;
+  providerMessage?: string;
+  requestId?: string;
 }
 
-function openRouterDiagnostics(error: unknown): OpenRouterDiagnostics {
-  const body = parseProviderBody(error);
+function geminiDiagnostics(error: unknown): GeminiDiagnostics {
+  const body = isRecord(error) ? error : undefined;
   const providerCodeValue = body?.code;
   const providerCode = typeof providerCodeValue === 'number'
     ? providerCodeValue
@@ -364,7 +239,7 @@ function openRouterDiagnostics(error: unknown): OpenRouterDiagnostics {
   const status = numericStatus(error) ?? (typeof providerCodeValue === 'number' ? providerCodeValue : undefined);
   const requestId = safeDiagnosticToken(findDiagnosticValue(body, new Set(['request_id', 'requestId'])));
   const normalizedReason = reason?.toLowerCase().replace(/[^a-z]/g, '') ?? '';
-  const explicitQuotaExhaustion = status === 402
+  const explicitQuotaExhaustion = status === 429
     || normalizedReason.includes('quotaexhaust')
     || /billing|spend cap|prepay|daily quota|quota.{0,40}(?:billing|exhausted|depleted)|(?:exhausted|depleted).{0,40}quota/i.test(message);
   const retryAfterMs = Math.max(
@@ -386,7 +261,7 @@ function openRouterDiagnostics(error: unknown): OpenRouterDiagnostics {
   };
 }
 
-function isRetryableOpenRouterFailure(diagnostics: OpenRouterDiagnostics): boolean {
+function isRetryableGeminiFailure(diagnostics: GeminiDiagnostics): boolean {
   if (diagnostics.upstreamStatus === 503) return true;
   if (diagnostics.upstreamStatus !== 429 || diagnostics.quotaExhausted) return false;
   return true;
@@ -395,11 +270,11 @@ function isRetryableOpenRouterFailure(diagnostics: OpenRouterDiagnostics): boole
 function logUpstreamFailure(
   task: string,
   model: string,
-  diagnostics: OpenRouterDiagnostics,
+  diagnostics: GeminiDiagnostics,
   attempt: number,
   willRetry: boolean,
 ): void {
-  console.warn('[openrouter] upstream request failed', {
+  console.warn('[gemini] upstream request failed', {
     task,
     model,
     upstreamStatus: diagnostics.upstreamStatus ?? null,
@@ -414,51 +289,37 @@ function logUpstreamFailure(
   });
 }
 
-function mapOpenRouterError(error: unknown, diagnostics = openRouterDiagnostics(error)): never {
+function mapGeminiError(error: unknown, diagnostics = geminiDiagnostics(error)): never {
   if (error instanceof AppError) throw error;
   const status = diagnostics.upstreamStatus;
   if ((status === 429 || status === 402) && diagnostics.quotaExhausted) {
     throw new AppError(
       status,
       'AI_QUOTA_EXHAUSTED',
-      'OpenRouter reports that the available quota for this project or model is exhausted. Check OpenRouter credits and billing before retrying.',
+      'Gemini reports that the available quota for this project or model is exhausted. Check Google AI Studio credits and billing before retrying.',
     );
   }
   if (status === 401 || status === 403) {
-    throw new AppError(503, 'AI_AUTH_FAILED', 'OpenRouter rejected the configured API credentials. Check the backend API key configuration.');
+    throw new AppError(503, 'AI_AUTH_FAILED', 'Gemini rejected the configured API credentials. Check the backend API key configuration.');
   }
   if (status === 404) {
-    throw new AppError(503, 'AI_MODEL_UNAVAILABLE', 'The configured OpenRouter model is unavailable.');
+    throw new AppError(503, 'AI_MODEL_UNAVAILABLE', 'The configured Gemini model is unavailable.');
   }
   if (status === 429) {
-    throw new AppError(429, 'AI_RATE_LIMITED', 'OpenRouter is still rate-limiting requests. Please wait before retrying; if this continues, review the project quota and billing.');
+    throw new AppError(429, 'AI_RATE_LIMITED', 'Gemini is still rate-limiting requests. Please wait before retrying; if this continues, review the project quota and billing.');
   }
   if (status === 400) {
-    throw new AppError(502, 'AI_BAD_REQUEST', 'OpenRouter rejected the generation request.');
+    throw new AppError(502, 'AI_BAD_REQUEST', 'Gemini rejected the generation request.');
   }
   if (status === 408) {
-    throw new AppError(504, 'AI_TIMEOUT', 'OpenRouter request took too long. Please try again.');
+    throw new AppError(504, 'AI_TIMEOUT', 'Gemini request took too long. Please try again.');
   }
-  throw new AppError(503, 'AI_UNAVAILABLE', 'OpenRouter is temporarily unavailable. Please try again.');
+  throw new AppError(503, 'AI_UNAVAILABLE', 'Gemini is temporarily unavailable. Please try again.');
 }
 
-function readResponseText(completion: OpenRouterChatCompletion): string {
-  const choice = completion.choices?.[0];
-  if (!choice?.message?.content) {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter returned an empty response.');
-  }
-
-  const finishReason = choice.finish_reason?.toUpperCase();
-  if (finishReason === 'LENGTH' || finishReason === 'MAX_TOKENS') {
-    throw new AppError(502, 'AI_TOKEN_LIMIT', 'OpenRouter reached its response limit before finishing. Please try a shorter request.');
-  }
-  if (finishReason && !['STOP', 'END_TURN'].includes(finishReason)) {
-    throw new AppError(502, 'AI_INCOMPLETE_RESPONSE', 'OpenRouter did not finish its response. Please retry.');
-  }
-
-  const text = choice.message.content;
-  if (typeof text !== 'string' || !text.trim()) {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter returned an empty response.');
+function readResponseText(text: string | null | undefined): string {
+  if (!text?.trim()) {
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Gemini returned an empty response.');
   }
   return text;
 }
@@ -484,7 +345,7 @@ const inFlightGenerations = new Map<string, InFlightGeneration>();
 
 function generationKey(options: RequestGenerationOptions): string {
   return createHash('sha256').update(JSON.stringify({
-    model: env.openRouterModel,
+    model: env.geminiModel,
     task: options.task,
     system: options.system,
     prompt: options.prompt,
@@ -528,62 +389,57 @@ async function performGenerationWithRetry(
   for (let attempt = 1; attempt <= MAX_GENERATION_ATTEMPTS; attempt += 1) {
     if (signal.aborted) throw new AppError(499, 'AI_CANCELLED', 'The AI request was cancelled.');
     const remainingMs = options.timeoutMs - (performance.now() - startedAt);
-    if (remainingMs <= 0) throw new AppError(504, 'AI_TIMEOUT', 'OpenRouter request took too long. Please try again.');
+    if (remainingMs <= 0) throw new AppError(504, 'AI_TIMEOUT', 'Gemini request took too long. Please try again.');
 
     try {
-      const messages = [
-        { role: 'system' as const, content: options.system },
-        { role: 'user' as const, content: options.prompt },
+      const client = geminiClient();
+      const contents = [
+        { role: 'user', parts: [{ text: options.system }] },
+        { role: 'user', parts: [{ text: options.prompt }] },
       ];
 
-      const config: OpenRouterGenerateConfig = {
-        model: env.openRouterModel,
-        messages,
+      const config: Record<string, unknown> = {
         temperature: 0.2,
-        max_tokens: options.numPredict,
-        timeout: remainingMs,
-        signal: options.signal,
+        maxOutputTokens: options.numPredict,
       };
 
       if (options.jsonSchema) {
-        config.response_format = {
-          type: 'json_schema',
-          json_schema: {
-            name: 'structured_output',
-            schema: options.jsonSchema,
-            strict: true,
-          },
-        };
+        config.responseMimeType = 'application/json';
+        config.responseSchema = options.jsonSchema;
       }
 
-      const completion = await runWithTimeout(
-        (abortSignal) => openRouterClient().chat.completions.create({ ...config, signal: abortSignal }),
+      const response = await runWithTimeout(
+        (abortSignal) => client.models.generateContent({
+          model: env.geminiModel,
+          contents,
+          config,
+        }),
         remainingMs,
         signal,
       );
 
-      const text = readResponseText(completion);
-      console.info('[openrouter] generation succeeded', {
+      const text = readResponseText(response.text);
+      console.info('[gemini] generation succeeded', {
         task: options.task,
-        model: safeModelName(),
+        model: env.geminiModel,
         attempts: attempt,
         elapsedMs: Math.round(performance.now() - startedAt),
       });
       return text;
     } catch (error) {
       if (error instanceof AppError) throw error;
-      const diagnostics = openRouterDiagnostics(error);
-      const retryable = isRetryableOpenRouterFailure(diagnostics);
+      const diagnostics = geminiDiagnostics(error);
+      const retryable = isRetryableGeminiFailure(diagnostics);
       const delayMs = retryDelayMs(attempt, diagnostics.retryAfterMs);
       const timeLeftMs = options.timeoutMs - (performance.now() - startedAt);
       const willRetry = retryable && attempt < MAX_GENERATION_ATTEMPTS && delayMs < timeLeftMs;
-      logUpstreamFailure(options.task, safeModelName(), diagnostics, attempt, willRetry);
-      if (!willRetry) mapOpenRouterError(error, diagnostics);
+      logUpstreamFailure(options.task, env.geminiModel, diagnostics, attempt, willRetry);
+      if (!willRetry) mapGeminiError(error, diagnostics);
       await delayWithAbort(delayMs, signal);
     }
   }
 
-  throw new AppError(503, 'AI_UNAVAILABLE', 'OpenRouter is temporarily unavailable. Please try again.');
+  throw new AppError(503, 'AI_UNAVAILABLE', 'Gemini is temporarily unavailable. Please try again.');
 }
 
 function waitForInFlightGeneration(entry: InFlightGeneration, signal?: AbortSignal): Promise<string> {
@@ -644,7 +500,7 @@ export async function generateStructured<T>(options: AiGenerationOptions<T>): Pr
     return parsed.data;
   }
 
-  const jsonSchema = toOpenRouterJsonSchema(options.schema);
+  const jsonSchema = toGeminiJsonSchema(options.schema);
   const inferenceStartedAt = performance.now();
   const result = await requestGeneration({
     task: options.task,
@@ -669,7 +525,7 @@ export async function generateStructured<T>(options: AiGenerationOptions<T>): Pr
   const parsed = options.schema.safeParse(raw);
   options.onTiming?.('validation', performance.now() - validationStartedAt);
   if (!parsed.success) {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter response did not match the required format.');
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Gemini response did not match the required format.');
   }
   return parsed.data;
 }
@@ -689,7 +545,7 @@ export async function generateText(options: AiTextOptions): Promise<string> {
 }
 
 export function getAiConfiguration(): { configured: boolean; provider: string; model: string } {
-  return { configured: Boolean(env.openRouterApiKey), provider: 'openrouter', model: env.openRouterModel };
+  return { configured: Boolean(env.geminiApiKey), provider: 'gemini', model: env.geminiModel };
 }
 
 export function checkAiHealth(): { configured: boolean; provider: string; model: string } {

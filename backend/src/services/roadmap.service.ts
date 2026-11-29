@@ -1,6 +1,6 @@
 import { getPrismaClient } from '../config/database.js';
 import { AppError } from '../utils/app-error.js';
-import { generateStructured } from './openrouter.js';
+import { generateStructured } from './gemini.js';
 import { buildStudentProfileContext } from './profile-context.js';
 import { recordActivity, refreshAchievements } from './activity.service.js';
 import { roadmapOutputSchema, type roadmapGenerateSchema } from '../schemas/roadmap.schema.js';
@@ -117,7 +117,7 @@ export async function generateRoadmap(userId: string, input: GenerateInput, sign
       || (input.durationWeeks <= 12 && new Set(output.tasks.map((task) => task.week)).size !== input.durationWeeks)
       || !output.tasks.some((task) => task.isMilestone)
     ) {
-      throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter returned an incomplete or inconsistent roadmap. Please retry.');
+      throw new AppError(502, 'AI_INVALID_RESPONSE', 'Gemini returned an incomplete or inconsistent roadmap. Please retry.');
     }
 
     const persistenceStartedAt = performance.now();
