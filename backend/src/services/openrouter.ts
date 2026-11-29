@@ -1,4 +1,3 @@
-import Groq from 'groq-sdk';
 import { createHash } from 'node:crypto';
 import { z, type ZodType } from 'zod';
 import { env } from '../config/env.js';
@@ -26,69 +25,138 @@ export interface AiTextOptions {
   signal?: AbortSignal;
 }
 
-interface GroqGenerateConfig {
+interface OpenRouterGenerateConfig {
   model: string;
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
   temperature: number;
-  maxTokens: number;
-  responseFormat?: { type: 'json_object' | 'json_schema'; json_schema?: Record<string, unknown> };
+  max_tokens: number;
+  response_format?: { type: 'json_object' | 'json_schema'; json_schema?: Record<string, unknown> };
   timeout: number;
-  maxRetries: number;
   signal?: AbortSignal;
 }
 
-interface GroqDiagnostics {
+interface OpenRouterDiagnostics {
   upstreamStatus?: number;
   providerCode?: string | number;
   providerStatus?: string;
   reason?: string;
-  quotaMetric?: string;
   retryAfterMs?: number;
   quotaExhausted: boolean;
   providerMessage?: string;
+  requestId?: string;
 }
 
-export interface GroqClientLike {
+export interface OpenRouterClientLike {
   chat: {
     completions: {
-      create(config: GroqGenerateConfig): Promise<Groq.Chat.ChatCompletion>;
+      create(config: OpenRouterGenerateConfig): Promise<OpenRouterChatCompletion>;
     };
   };
 }
 
-let cachedClient: GroqClientLike | undefined;
-let testClient: GroqClientLike | undefined;
+interface OpenRouterChatCompletion {
+  id: string;
+  choices: Array<{
+    index: number;
+    message: { role: string; content: string | null };
+    finish_reason: string | null;
+  }>;
+  model: string;
+  usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
+}
+
+let cachedClient: OpenRouterClientLike | undefined;
+let testClient: OpenRouterClientLike | undefined;
 
 const MAX_GENERATION_ATTEMPTS = 3;
 const RETRY_BASE_DELAY_MS = 250;
 const RETRY_MAX_DELAY_MS = 2000;
 
-interface GroqRetryTestHooks {
+interface OpenRouterRetryTestHooks {
   sleep?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
   random?: () => number;
 }
 
-let retryTestHooks: GroqRetryTestHooks | undefined;
+let retryTestHooks: OpenRouterRetryTestHooks | undefined;
 
-export function setGroqClientForTesting(client: GroqClientLike | undefined): void {
+export function setOpenRouterClientForTesting(client: OpenRouterClientLike | undefined): void {
   testClient = client;
   if (!client) cachedClient = undefined;
 }
 
-export function setGroqRetryHooksForTesting(hooks: GroqRetryTestHooks | undefined): void {
+export function setOpenRouterRetryHooksForTesting(hooks: OpenRouterRetryTestHooks | undefined): void {
   retryTestHooks = hooks;
 }
 
-function groqClient(): GroqClientLike {
+function openRouterClient(): OpenRouterClientLike {
   if (testClient) return testClient;
   if (!cachedClient) {
-    cachedClient = new Groq({
-      apiKey: env.groqApiKey,
-      timeout: env.groqTimeoutMs,
-      maxRetries: env.groqMaxRetries,
-    }) as unknown as GroqClientLike;
+    cachedClient = createOpenRouterClient();
   }
   return cachedClient;
+}
+
+function createOpenRouterClient(): OpenRouterClientLike {
+  return {
+    chat: {
+      completions: {
+        async create(config: OpenRouterGenerateConfig): Promise<OpenRouterChatCompletion> {
+          const { signal, timeout, ...body } = config;
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), timeout);
+          if (signal) {
+            signal.addEventListener('abort', () => controller.abort(), { once: true });
+          }
+
+          try {
+            const headers: Record<string, string> = {
+              'Authorization': `Bearer ${env.openRouterApiKey}`,
+              'Content-Type': 'application/json',
+            };
+            if (env.openRouterSiteUrl) headers['HTTP-Referer'] = env.openRouterSiteUrl;
+            if (env.openRouterAppName) headers['X-OpenRouter-Title'] = env.openRouterAppName;
+
+            const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+              method: 'POST',
+              headers,
+              body: JSON.stringify(body),
+              signal: controller.signal,
+            });
+
+            const responseText = await response.text();
+            let data: unknown;
+            try {
+              data = JSON.parse(responseText);
+            } catch {
+              throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter returned non-JSON response.');
+            }
+
+            if (!response.ok) {
+              const error: Error & { status?: number; error?: unknown; headers?: Headers } = new Error(
+                `OpenRouter API error: ${response.status} ${response.statusText}`
+              );
+              error.status = response.status;
+              error.error = data;
+              error.headers = response.headers;
+              throw error;
+            }
+
+            const completion = data as OpenRouterChatCompletion;
+            if (!completion.choices || !completion.choices.length || !completion.choices[0].message?.content) {
+              throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter returned an empty response.');
+            }
+
+            return completion;
+          } finally {
+            clearTimeout(timeoutId);
+            if (signal) {
+              signal.removeEventListener('abort', () => controller.abort());
+            }
+          }
+        },
+      },
+    },
+  };
 }
 
 function isTestMockEnabled(): boolean {
@@ -112,28 +180,28 @@ function recursivelyRestrictObjects(value: unknown): void {
   Object.values(value).forEach(recursivelyRestrictObjects);
 }
 
-export function toGroqJsonSchema<T>(schema: ZodType<T>): Record<string, unknown> {
+export function toOpenRouterJsonSchema<T>(schema: ZodType<T>): Record<string, unknown> {
   try {
     const jsonSchema = z.toJSONSchema(schema) as Record<string, unknown>;
     delete jsonSchema.$schema;
     recursivelyRestrictObjects(jsonSchema);
     return jsonSchema;
   } catch {
-    throw new AppError(500, 'AI_SCHEMA_UNSUPPORTED', 'The response schema cannot be sent to Groq.');
+    throw new AppError(500, 'AI_SCHEMA_UNSUPPORTED', 'The response schema cannot be sent to OpenRouter.');
   }
 }
 
 export function parseJsonResponse(text: string): unknown {
   const trimmed = text.trim();
   if (!trimmed) {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Groq returned an empty response.');
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter returned an empty response.');
   }
 
   const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
   try {
     return JSON.parse(fenced?.[1] ?? trimmed) as unknown;
   } catch {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Groq returned malformed JSON.');
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter returned malformed JSON.');
   }
 }
 
@@ -159,13 +227,13 @@ export async function runWithTimeout<T>(
         timeoutId = setTimeout(() => {
           timedOut = true;
           controller.abort();
-          reject(new AppError(504, 'AI_TIMEOUT', 'Groq request took too long. Please try again.'));
+          reject(new AppError(504, 'AI_TIMEOUT', 'OpenRouter request took too long. Please try again.'));
         }, timeoutMs);
       }),
     ]);
   } catch (error) {
     if (timedOut) {
-      throw new AppError(504, 'AI_TIMEOUT', 'Groq request took too long. Please try again.');
+      throw new AppError(504, 'AI_TIMEOUT', 'OpenRouter request took too long. Please try again.');
     }
     if (callerSignal?.aborted) {
       throw new AppError(499, 'AI_CANCELLED', 'The AI request was cancelled.');
@@ -271,15 +339,15 @@ function safeDiagnosticToken(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const token = value.trim();
   if (!token || token.length > 160 || !/^[A-Za-z0-9_./:-]+$/.test(token)) return undefined;
-  if (env.groqApiKey && token.includes(env.groqApiKey)) return undefined;
+  if (env.openRouterApiKey && token.includes(env.openRouterApiKey)) return undefined;
   return token;
 }
 
 function safeModelName(): string {
-  return env.groqApiKey && env.groqModel.includes(env.groqApiKey) ? '[redacted]' : env.groqModel;
+  return env.openRouterApiKey && env.openRouterModel.includes(env.openRouterApiKey) ? '[redacted]' : env.openRouterModel;
 }
 
-function groqDiagnostics(error: unknown): GroqDiagnostics {
+function openRouterDiagnostics(error: unknown): OpenRouterDiagnostics {
   const body = parseProviderBody(error);
   const providerCodeValue = body?.code;
   const providerCode = typeof providerCodeValue === 'number'
@@ -287,7 +355,6 @@ function groqDiagnostics(error: unknown): GroqDiagnostics {
     : safeDiagnosticToken(providerCodeValue);
   const providerStatus = safeDiagnosticToken(body?.status);
   const reason = safeDiagnosticToken(findDiagnosticValue(body, new Set(['reason'])));
-  const quotaMetric = safeDiagnosticToken(findDiagnosticValue(body, new Set(['quotaMetric', 'quota_metric', 'metricName', 'metric_name'])));
   const retryInfoValue = findDiagnosticValue(body, new Set(['retryDelay', 'retry_delay']));
   const retryInfo = parseRetryDelay(retryInfoValue);
   const message = typeof body?.message === 'string' ? body.message : '';
@@ -295,6 +362,7 @@ function groqDiagnostics(error: unknown): GroqDiagnostics {
   const headerRetry = responseRetryAfter(error);
   const hasRetryHint = headerRetry !== undefined || retryInfoValue !== undefined || phraseRetry !== undefined;
   const status = numericStatus(error) ?? (typeof providerCodeValue === 'number' ? providerCodeValue : undefined);
+  const requestId = safeDiagnosticToken(findDiagnosticValue(body, new Set(['request_id', 'requestId'])));
   const normalizedReason = reason?.toLowerCase().replace(/[^a-z]/g, '') ?? '';
   const explicitQuotaExhaustion = status === 402
     || normalizedReason.includes('quotaexhaust')
@@ -311,14 +379,14 @@ function groqDiagnostics(error: unknown): GroqDiagnostics {
     providerCode,
     providerStatus,
     reason,
-    quotaMetric,
     retryAfterMs: hasRetryHint ? retryAfterMs : undefined,
     quotaExhausted,
     providerMessage: message,
+    requestId,
   };
 }
 
-function isRetryableGroqFailure(diagnostics: GroqDiagnostics): boolean {
+function isRetryableOpenRouterFailure(diagnostics: OpenRouterDiagnostics): boolean {
   if (diagnostics.upstreamStatus === 503) return true;
   if (diagnostics.upstreamStatus !== 429 || diagnostics.quotaExhausted) return false;
   return true;
@@ -327,69 +395,70 @@ function isRetryableGroqFailure(diagnostics: GroqDiagnostics): boolean {
 function logUpstreamFailure(
   task: string,
   model: string,
-  diagnostics: GroqDiagnostics,
+  diagnostics: OpenRouterDiagnostics,
   attempt: number,
   willRetry: boolean,
 ): void {
-  console.warn('[groq] upstream request failed', {
+  console.warn('[openrouter] upstream request failed', {
     task,
     model,
     upstreamStatus: diagnostics.upstreamStatus ?? null,
     upstreamCode: diagnostics.providerCode ?? diagnostics.upstreamStatus ?? null,
     providerStatus: diagnostics.providerStatus ?? null,
     reason: diagnostics.reason ?? null,
-    quotaMetric: diagnostics.quotaMetric ?? null,
     retryAfterMs: diagnostics.retryAfterMs ?? null,
+    quotaExhausted: diagnostics.quotaExhausted,
+    requestId: diagnostics.requestId ?? null,
     attempt,
     willRetry,
   });
 }
 
-function mapGroqError(error: unknown, diagnostics = groqDiagnostics(error)): never {
+function mapOpenRouterError(error: unknown, diagnostics = openRouterDiagnostics(error)): never {
   if (error instanceof AppError) throw error;
   const status = diagnostics.upstreamStatus;
   if ((status === 429 || status === 402) && diagnostics.quotaExhausted) {
     throw new AppError(
       status,
       'AI_QUOTA_EXHAUSTED',
-      'Groq reports that the available quota for this project or model is exhausted. Check Groq Console usage, rate limits, and billing before retrying.',
+      'OpenRouter reports that the available quota for this project or model is exhausted. Check OpenRouter credits and billing before retrying.',
     );
   }
   if (status === 401 || status === 403) {
-    throw new AppError(503, 'AI_AUTH_FAILED', 'Groq rejected the configured API credentials. Check the backend API key configuration.');
+    throw new AppError(503, 'AI_AUTH_FAILED', 'OpenRouter rejected the configured API credentials. Check the backend API key configuration.');
   }
   if (status === 404) {
-    throw new AppError(503, 'AI_MODEL_UNAVAILABLE', 'The configured Groq model is unavailable.');
+    throw new AppError(503, 'AI_MODEL_UNAVAILABLE', 'The configured OpenRouter model is unavailable.');
   }
   if (status === 429) {
-    throw new AppError(429, 'AI_RATE_LIMITED', 'Groq is still rate-limiting requests. Please wait before retrying; if this continues, review the project quota and billing.');
+    throw new AppError(429, 'AI_RATE_LIMITED', 'OpenRouter is still rate-limiting requests. Please wait before retrying; if this continues, review the project quota and billing.');
   }
   if (status === 400) {
-    throw new AppError(502, 'AI_BAD_REQUEST', 'Groq rejected the generation request.');
+    throw new AppError(502, 'AI_BAD_REQUEST', 'OpenRouter rejected the generation request.');
   }
   if (status === 408) {
-    throw new AppError(504, 'AI_TIMEOUT', 'Groq request took too long. Please try again.');
+    throw new AppError(504, 'AI_TIMEOUT', 'OpenRouter request took too long. Please try again.');
   }
-  throw new AppError(503, 'AI_UNAVAILABLE', 'Groq is temporarily unavailable. Please try again.');
+  throw new AppError(503, 'AI_UNAVAILABLE', 'OpenRouter is temporarily unavailable. Please try again.');
 }
 
-function readResponseText(completion: Groq.Chat.ChatCompletion): string {
+function readResponseText(completion: OpenRouterChatCompletion): string {
   const choice = completion.choices?.[0];
   if (!choice?.message?.content) {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Groq returned an empty response.');
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter returned an empty response.');
   }
 
   const finishReason = choice.finish_reason?.toUpperCase();
   if (finishReason === 'LENGTH' || finishReason === 'MAX_TOKENS') {
-    throw new AppError(502, 'AI_TOKEN_LIMIT', 'Groq reached its response limit before finishing. Please try a shorter request.');
+    throw new AppError(502, 'AI_TOKEN_LIMIT', 'OpenRouter reached its response limit before finishing. Please try a shorter request.');
   }
   if (finishReason && !['STOP', 'END_TURN'].includes(finishReason)) {
-    throw new AppError(502, 'AI_INCOMPLETE_RESPONSE', 'Groq did not finish its response. Please retry.');
+    throw new AppError(502, 'AI_INCOMPLETE_RESPONSE', 'OpenRouter did not finish its response. Please retry.');
   }
 
   const text = choice.message.content;
   if (typeof text !== 'string' || !text.trim()) {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Groq returned an empty response.');
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter returned an empty response.');
   }
   return text;
 }
@@ -415,7 +484,7 @@ const inFlightGenerations = new Map<string, InFlightGeneration>();
 
 function generationKey(options: RequestGenerationOptions): string {
   return createHash('sha256').update(JSON.stringify({
-    model: env.groqModel,
+    model: env.openRouterModel,
     task: options.task,
     system: options.system,
     prompt: options.prompt,
@@ -459,7 +528,7 @@ async function performGenerationWithRetry(
   for (let attempt = 1; attempt <= MAX_GENERATION_ATTEMPTS; attempt += 1) {
     if (signal.aborted) throw new AppError(499, 'AI_CANCELLED', 'The AI request was cancelled.');
     const remainingMs = options.timeoutMs - (performance.now() - startedAt);
-    if (remainingMs <= 0) throw new AppError(504, 'AI_TIMEOUT', 'Groq request took too long. Please try again.');
+    if (remainingMs <= 0) throw new AppError(504, 'AI_TIMEOUT', 'OpenRouter request took too long. Please try again.');
 
     try {
       const messages = [
@@ -467,18 +536,17 @@ async function performGenerationWithRetry(
         { role: 'user' as const, content: options.prompt },
       ];
 
-      const config: GroqGenerateConfig = {
-        model: env.groqModel,
+      const config: OpenRouterGenerateConfig = {
+        model: env.openRouterModel,
         messages,
         temperature: 0.2,
-        maxTokens: options.numPredict,
+        max_tokens: options.numPredict,
         timeout: remainingMs,
-        maxRetries: 0,
         signal: options.signal,
       };
 
       if (options.jsonSchema) {
-        config.responseFormat = {
+        config.response_format = {
           type: 'json_schema',
           json_schema: {
             name: 'structured_output',
@@ -489,13 +557,13 @@ async function performGenerationWithRetry(
       }
 
       const completion = await runWithTimeout(
-        (abortSignal) => groqClient().chat.completions.create({ ...config, signal: abortSignal }),
+        (abortSignal) => openRouterClient().chat.completions.create({ ...config, signal: abortSignal }),
         remainingMs,
         signal,
       );
 
       const text = readResponseText(completion);
-      console.info('[groq] generation succeeded', {
+      console.info('[openrouter] generation succeeded', {
         task: options.task,
         model: safeModelName(),
         attempts: attempt,
@@ -504,18 +572,18 @@ async function performGenerationWithRetry(
       return text;
     } catch (error) {
       if (error instanceof AppError) throw error;
-      const diagnostics = groqDiagnostics(error);
-      const retryable = isRetryableGroqFailure(diagnostics);
+      const diagnostics = openRouterDiagnostics(error);
+      const retryable = isRetryableOpenRouterFailure(diagnostics);
       const delayMs = retryDelayMs(attempt, diagnostics.retryAfterMs);
       const timeLeftMs = options.timeoutMs - (performance.now() - startedAt);
       const willRetry = retryable && attempt < MAX_GENERATION_ATTEMPTS && delayMs < timeLeftMs;
       logUpstreamFailure(options.task, safeModelName(), diagnostics, attempt, willRetry);
-      if (!willRetry) mapGroqError(error, diagnostics);
+      if (!willRetry) mapOpenRouterError(error, diagnostics);
       await delayWithAbort(delayMs, signal);
     }
   }
 
-  throw new AppError(503, 'AI_UNAVAILABLE', 'Groq is temporarily unavailable. Please try again.');
+  throw new AppError(503, 'AI_UNAVAILABLE', 'OpenRouter is temporarily unavailable. Please try again.');
 }
 
 function waitForInFlightGeneration(entry: InFlightGeneration, signal?: AbortSignal): Promise<string> {
@@ -576,7 +644,7 @@ export async function generateStructured<T>(options: AiGenerationOptions<T>): Pr
     return parsed.data;
   }
 
-  const jsonSchema = toGroqJsonSchema(options.schema);
+  const jsonSchema = toOpenRouterJsonSchema(options.schema);
   const inferenceStartedAt = performance.now();
   const result = await requestGeneration({
     task: options.task,
@@ -601,7 +669,7 @@ export async function generateStructured<T>(options: AiGenerationOptions<T>): Pr
   const parsed = options.schema.safeParse(raw);
   options.onTiming?.('validation', performance.now() - validationStartedAt);
   if (!parsed.success) {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Groq response did not match the required format.');
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter response did not match the required format.');
   }
   return parsed.data;
 }
@@ -621,7 +689,7 @@ export async function generateText(options: AiTextOptions): Promise<string> {
 }
 
 export function getAiConfiguration(): { configured: boolean; provider: string; model: string } {
-  return { configured: Boolean(env.groqApiKey), provider: 'groq', model: env.groqModel };
+  return { configured: Boolean(env.openRouterApiKey), provider: 'openrouter', model: env.openRouterModel };
 }
 
 export function checkAiHealth(): { configured: boolean; provider: string; model: string } {

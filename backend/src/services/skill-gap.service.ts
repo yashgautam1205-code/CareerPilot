@@ -1,6 +1,6 @@
 import { getPrismaClient } from '../config/database.js';
 import { AppError } from '../utils/app-error.js';
-import { generateStructured } from './groq.js';
+import { generateStructured } from './openrouter.js';
 import { buildStudentProfileContext } from './profile-context.js';
 import {
   skillGapGenerationSchema,
@@ -185,7 +185,7 @@ export async function analyzeSkillGaps(userId: string, input: AnalyzeInput, sign
   }
 
   if (!gaps.length) {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Groq returned no skill requirements.');
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter returned no skill requirements.');
   }
 
   const totalWeight = effectiveTargetSkills.reduce((sum, item) =>
@@ -204,7 +204,7 @@ export async function analyzeSkillGaps(userId: string, input: AnalyzeInput, sign
   ].join(' ');
   const validated = skillGapOutputSchema.safeParse({ overallReadiness, summary, gaps });
   if (!validated.success) {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Groq skill-gap analysis did not match the required format.');
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter skill-gap analysis did not match the required format.');
   }
 
   const saved = await client.skillGap.create({

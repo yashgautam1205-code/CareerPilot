@@ -5,7 +5,7 @@ import test from 'node:test';
 import request from 'supertest';
 import { app } from '../app.js';
 import { getPrismaClient } from '../config/database.js';
-import { setGroqClientForTesting } from '../services/groq.js';
+import { setOpenRouterClientForTesting } from '../services/openrouter.js';
 
 const prisma = getPrismaClient();
 if (!prisma) throw new Error('AI tests require DATABASE_URL.');
@@ -13,14 +13,14 @@ if (!prisma) throw new Error('AI tests require DATABASE_URL.');
 const password = 'Test-only-password-9';
 const createdEmails: string[] = [];
 
-function installGroqResponse(text: string, finishReason: 'stop' | 'length' = 'stop'): void {
-  setGroqClientForTesting({
+function installOpenRouterResponse(text: string, finishReason: 'stop' | 'length' = 'stop'): void {
+  setOpenRouterClientForTesting({
     chat: {
       completions: {
         create: async () => ({
           id: 'test-completion-id',
           created: Math.floor(Date.now() / 1000),
-          model: 'openai/gpt-oss-20b',
+          model: 'openai/gpt-oss-20b:free',
           object: 'chat.completion',
           choices: [{ index: 0, message: { content: text, role: 'assistant' }, finish_reason: finishReason, logprobs: null }],
         }),
@@ -87,7 +87,7 @@ test('Phase 3: career discovery, compare and interests', async () => {
 
   const previousMock = process.env.AI_TEST_MOCK;
   process.env.AI_TEST_MOCK = 'false';
-  setGroqClientForTesting({
+  setOpenRouterClientForTesting({
     chat: {
       completions: {
         create: async () => {
@@ -116,7 +116,7 @@ test('Phase 3: career discovery, compare and interests', async () => {
     assert.match(response.body.message, /quota.*exhausted/i);
     assert.equal(response.body.data, undefined);
   } finally {
-    setGroqClientForTesting(undefined);
+    setOpenRouterClientForTesting(undefined);
     if (previousMock === undefined) delete process.env.AI_TEST_MOCK;
     else process.env.AI_TEST_MOCK = previousMock;
   }
@@ -196,7 +196,7 @@ test('Phase 5: skill-gap analysis and refresh', async () => {
 
   const previousMock = process.env.AI_TEST_MOCK;
   process.env.AI_TEST_MOCK = 'false';
-  installGroqResponse(JSON.stringify({
+  installOpenRouterResponse(JSON.stringify({
       summary: 'The model returned only two of the verified requirements for this career path.',
       gaps: [
         { skillName: 'React', requiredProficiency: 3, reason: 'React is a core frontend framework used to build user interfaces.', resources: ['Build a small React app.'] },
@@ -214,8 +214,8 @@ test('Phase 5: skill-gap analysis and refresh', async () => {
       assert.ok(names.has(name), `expected gap for ${name}`);
     }
     assert.ok(gaps.some((gap) => gap.currentProficiency === 2), 'recorded proficiency must be preserved');
-  } finally {
-    setGroqClientForTesting(undefined);
+} finally {
+    setOpenRouterClientForTesting(undefined);
     if (previousMock === undefined) delete process.env.AI_TEST_MOCK;
     else process.env.AI_TEST_MOCK = previousMock;
   }
@@ -385,7 +385,7 @@ test('Mentor does not persist an incomplete assistant response', async () => {
   const { token } = await registerStudent('IncompleteMentor');
   const previousMock = process.env.AI_TEST_MOCK;
   process.env.AI_TEST_MOCK = 'false';
-  installGroqResponse('A deliberately truncated answer', 'length');
+  installOpenRouterResponse('A deliberately truncated answer', 'length');
 
   try {
     const response = await request(app)
@@ -402,7 +402,7 @@ test('Mentor does not persist an incomplete assistant response', async () => {
     assert.equal(conversations.status, 200);
     assert.equal(conversations.body.data.conversations.length, 0);
   } finally {
-    setGroqClientForTesting(undefined);
+    setOpenRouterClientForTesting(undefined);
     if (previousMock === undefined) delete process.env.AI_TEST_MOCK;
     else process.env.AI_TEST_MOCK = previousMock;
   }

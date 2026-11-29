@@ -1,6 +1,6 @@
 import { getPrismaClient } from '../config/database.js';
 import { AppError } from '../utils/app-error.js';
-import { generateStructured } from './groq.js';
+import { generateStructured } from './openrouter.js';
 import { buildStudentProfileContext, type StudentProfileContext } from './profile-context.js';
 import { refreshAchievements } from './activity.service.js';
 import {
@@ -186,13 +186,13 @@ export async function generateCareerRecommendations(userId: string, input: Recom
   });
 
   if (draft.recommendations.length > 3) {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Groq returned too many career recommendations. Please retry.');
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter returned too many career recommendations. Please retry.');
   }
   const seenSlugs = new Set<string>();
   const recommendations: Recommendation[] = draft.recommendations.map((item) => {
     const career = careerBySlug.get(item.careerSlug);
     if (!career || seenSlugs.has(item.careerSlug)) {
-      throw new AppError(502, 'AI_INVALID_RESPONSE', 'Groq selected an unknown or duplicate career path. Please retry.');
+      throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter selected an unknown or duplicate career path. Please retry.');
     }
     seenSlugs.add(item.careerSlug);
     const fit = compatibilityFor(career, recordedSkills, interestSignals);
@@ -211,7 +211,7 @@ export async function generateCareerRecommendations(userId: string, input: Recom
   });
   const validated = careerRecommendationListOutputSchema.safeParse({ recommendations });
   if (!validated.success) {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Groq recommendation did not match the required format.');
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter recommendation did not match the required format.');
   }
 
   const created = await client.$transaction(

@@ -1,7 +1,7 @@
 import type { AssessmentDifficulty, Prisma } from '@prisma/client';
 import { getPrismaClient } from '../config/database.js';
 import { AppError } from '../utils/app-error.js';
-import { generateStructured } from './groq.js';
+import { generateStructured } from './openrouter.js';
 import { recordActivity, refreshAchievements } from './activity.service.js';
 import { ASSESSMENT_CATEGORIES, assessmentQuestionsOutputSchema, type assessmentGenerateSchema } from '../schemas/assessment.schema.js';
 import type { z } from 'zod';
@@ -59,7 +59,7 @@ export async function generateAssessment(userId: string, input: GenerateInput, s
     signal,
   });
   if (output.questions.length !== input.questionCount) {
-    throw new AppError(502, 'AI_INVALID_RESPONSE', 'Groq generated an incomplete assessment. Please retry.');
+    throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter generated an incomplete assessment. Please retry.');
   }
   for (const question of output.questions) {
     const optionKeys = question.options.map((option) => option.key);
@@ -70,7 +70,7 @@ export async function generateAssessment(userId: string, input: GenerateInput, s
       || !optionKeys.includes(question.correctOption)
       || question.prompt.trim().length < 20
     ) {
-      throw new AppError(502, 'AI_INVALID_RESPONSE', 'Groq generated an invalid assessment question. Please retry.');
+      throw new AppError(502, 'AI_INVALID_RESPONSE', 'OpenRouter generated an invalid assessment question. Please retry.');
     }
     question.topic = input.topic ?? input.category;
   }
