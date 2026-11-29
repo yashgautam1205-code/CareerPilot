@@ -76,6 +76,40 @@ test('Phase 3: career discovery, compare and interests', async () => {
   const interests = await request(app).get('/api/v1/careers/interests').set('Authorization', `Bearer ${token}`);
   assert.equal(interests.status, 200);
   assert.ok(interests.body.data.interests.length >= 1);
+
+  const previousMock = process.env.AI_TEST_MOCK;
+  process.env.AI_TEST_MOCK = 'false';
+  setGeminiClientForTesting({
+    models: {
+      generateContent: async () => {
+        const error = new Error('Quota exhausted for this model.') as Error & { status: number; error: unknown };
+        error.status = 429;
+        error.error = { error: {
+          code: 429,
+          status: 'RESOURCE_EXHAUSTED',
+          message: 'Quota exhausted for this model.',
+          details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'QUOTA_EXHAUSTED' }],
+        } };
+        throw error;
+      },
+    },
+  });
+
+  try {
+    const response = await request(app)
+      .post('/api/v1/careers/recommendations')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ interests: ['data'] });
+    assert.equal(response.status, 429);
+    assert.equal(response.body.success, false);
+    assert.equal(response.body.error.code, 'AI_QUOTA_EXHAUSTED');
+    assert.match(response.body.message, /quota.*exhausted/i);
+    assert.equal(response.body.data, undefined);
+  } finally {
+    setGeminiClientForTesting(undefined);
+    if (previousMock === undefined) delete process.env.AI_TEST_MOCK;
+    else process.env.AI_TEST_MOCK = previousMock;
+  }
 });
 
 test('Phase 4: assessment generation, submission and ownership', async () => {

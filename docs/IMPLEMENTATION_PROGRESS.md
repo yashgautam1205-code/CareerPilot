@@ -19,7 +19,9 @@ This file summarizes the current application and the Google Gemini provider migr
 - Career recommendations, assessment questions, skill-gap analysis, roadmaps, project recommendations, mentor chat and mock interviews all use the centralized Gemini service.
 - Structured output is requested as JSON Schema, supports JSON surrounded by Markdown fences, then must pass the existing feature Zod schema and domain checks.
 - Empty, malformed, truncated, schema-invalid and provider-error responses return safe API errors; no replacement content is fabricated after a failed call.
-- Requests have per-feature timeouts and cancellation handling. Generation logs include only task, model and elapsed time.
+- Requests have per-feature timeouts and cancellation handling. Successful generation logs include task, model, attempt count and elapsed time.
+- Transient 429/503 errors receive at most three total attempts with exponential jitter and `Retry-After` handling; explicit quota exhaustion and permanent errors are not retried. Identical simultaneous generations share an in-flight call.
+- Upstream status, error code, retry timing and safe quota diagnostics are logged without API keys or raw provider messages; success is logged only after a response is accepted.
 - `GET /api/v1/health/ai` reports configuration metadata without making a generation request.
 - AI tests use mocked SDK results under test-only flags and do not call Google's API.
 

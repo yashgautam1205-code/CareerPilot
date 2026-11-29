@@ -116,7 +116,7 @@ The backend listens on port 4000 by default. It validates `GEMINI_API_KEY` durin
 
 All AI work uses one backend Gemini service. It supports plain-text mentor replies and structured JSON generation. For structured features it sends a JSON Schema, accepts plain JSON or JSON wrapped in Markdown fences, parses the result, and validates it against the feature's existing Zod schema. Invalid, empty, truncated or schema-invalid output produces a safe API error; the backend does not invent replacement content when Gemini fails.
 
-Requests have feature-specific timeouts and can be cancelled when a client disconnects. Rate limits, authentication failures, unavailable models and network errors are mapped to safe API responses. Logs contain the task name, configured model and elapsed time, not prompts, API keys or secret-bearing configuration.
+Requests have feature-specific timeouts and can be cancelled when a client disconnects. Transient 429 rate limits and 503 service overloads receive at most three total attempts with exponential jitter; `Retry-After` is honored when the SDK exposes it. Explicitly exhausted quota and permanent authentication/configuration errors are not retried. Identical simultaneous generations share one in-flight request. Logs include upstream status, safe error codes and quota diagnostics without prompts, API keys or provider error text.
 
 `GET /api/v1/health/ai` reports whether Gemini configuration is present and returns the provider and model names. It does not make a billable generation request or test external network reachability. `GET /api/v1/health/integrations` combines this configuration status with PostgreSQL connectivity.
 

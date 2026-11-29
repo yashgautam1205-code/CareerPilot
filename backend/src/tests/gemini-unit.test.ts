@@ -12,6 +12,7 @@ import {
   parseJsonResponse,
   runWithTimeout,
   setGeminiClientForTesting,
+  setGeminiRetryHooksForTesting,
   toGeminiJsonSchema,
   type GeminiClientLike,
 } from '../services/gemini.js';
@@ -24,14 +25,42 @@ function installResponse(text: string, finishReason = 'STOP'): void {
   });
 }
 
-function installFailure(status?: number, message = 'private API key details'): void {
+function sdkFailure(
+  status?: number,
+  message = 'private API key details',
+  details: { reason?: string; retryDelay?: string; retryAfter?: string; metric?: string } = {},
+): Error & { status?: number; error?: unknown; headers?: Headers } {
+  const error = new Error(`${status ?? ''} ${message}`) as Error & {
+    status?: number;
+    error?: unknown;
+    headers?: Headers;
+  };
+  if (status !== undefined) {
+    const apiError = {
+      code: status,
+      message,
+      status: status === 429 ? 'RESOURCE_EXHAUSTED' : status === 503 ? 'UNAVAILABLE' : 'INVALID_ARGUMENT',
+      details: [
+        ...(details.reason ? [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: details.reason,
+          metadata: details.metric ? { quotaMetric: details.metric } : {} }] : []),
+        ...(details.retryDelay ? [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: details.retryDelay }] : []),
+      ],
+    };
+    error.status = status;
+    error.error = { error: apiError };
+    error.headers = new Headers(details.retryAfter ? { 'Retry-After': details.retryAfter } : {});
+  }
+  return error;
+}
+
+function installFailure(
+  status?: number,
+  message = 'private API key details',
+  details: { reason?: string; retryDelay?: string; retryAfter?: string; metric?: string } = {},
+): void {
   setGeminiClientForTesting({
     models: {
-      generateContent: async () => {
-        const error = new Error(message) as Error & { status?: number };
-        if (status !== undefined) error.status = status;
-        throw error;
-      },
+      generateContent: async () => { throw sdkFailure(status, message, details); },
     },
   });
 }
@@ -47,6 +76,7 @@ function structuredOptions() {
 
 test.afterEach(() => {
   setGeminiClientForTesting(undefined);
+  setGeminiRetryHooksForTesting(undefined);
   process.env.AI_TEST_MOCK = 'true';
 });
 
@@ -91,7 +121,8 @@ test('structured generation configures Gemini JSON Schema and validates the resp
   assert.equal(request?.config.systemInstruction, 'Return a concise answer.');
   assert.equal(request?.config.maxOutputTokens, 80);
   assert.equal(request?.config.responseMimeType, 'application/json');
-  assert.deepEqual(request?.config.httpOptions, { timeout: 4000, retryOptions: { attempts: 1 } });
+  assert.ok((request?.config.httpOptions.timeout ?? 0) > 3900 && (request?.config.httpOptions.timeout ?? 0) <= 4000);
+  assert.deepEqual(request?.config.httpOptions.retryOptions, { attempts: 1 });
   assert.equal(Object.hasOwn(request?.config ?? {}, 'apiKey'), false);
   assert.equal(JSON.stringify(request).includes('test-only-gemini-key'), false);
 });
@@ -150,23 +181,159 @@ test('truncated Gemini output is reported as a token limit and not returned as c
     error instanceof AppError && error.code === 'AI_TOKEN_LIMIT');
 });
 
-test('rate-limit, authentication, model and temporary-service errors are mapped safely', async () => {
-  const cases = [
-    { status: 429, code: 'AI_RATE_LIMITED' },
+test('transient 429 retries once on success and honors Retry-After', async () => {
+  let calls = 0;
+  const delays: number[] = [];
+  setGeminiRetryHooksForTesting({ sleep: async (milliseconds) => { delays.push(milliseconds); }, random: () => 0 });
+  setGeminiClientForTesting({
+    models: {
+      generateContent: async () => {
+        calls += 1;
+        if (calls === 1) {
+          throw sdkFailure(429, 'Rate limit exceeded.', {
+            reason: 'rateLimitExceeded',
+            retryDelay: '1.25s',
+            retryAfter: '0.5',
+            metric: 'generativelanguage.googleapis.com/generate_content_requests',
+          });
+        }
+        return { text: 'A recovered response.', candidates: [{ finishReason: 'STOP' }] };
+      },
+    },
+  });
+
+  assert.equal(await generateText({ task: 'retry-success', system: 'Reply.', prompt: 'Try.' }), 'A recovered response.');
+  assert.equal(calls, 2);
+  assert.deepEqual(delays, [1250]);
+});
+
+test('exhausted 429 retries return a clear rate-limit error and safe upstream diagnostics', async () => {
+  let calls = 0;
+  const delays: number[] = [];
+  const logs: unknown[][] = [];
+  const originalWarn = console.warn;
+  console.warn = (...values: unknown[]) => { logs.push(values); };
+  setGeminiRetryHooksForTesting({ sleep: async (milliseconds) => { delays.push(milliseconds); }, random: () => 1 });
+  setGeminiClientForTesting({
+    models: {
+      generateContent: async () => {
+        calls += 1;
+        throw sdkFailure(429, `${process.env.GEMINI_API_KEY} private API key details`, {
+          reason: 'RATE_LIMIT_EXCEEDED',
+          metric: 'generativelanguage.googleapis.com/generate_content_requests',
+        });
+      },
+    },
+  });
+
+  try {
+    await assert.rejects(
+      generateText({ task: 'retry-exhausted', system: 'Reply.', prompt: 'Try.' }),
+      (error: unknown) => error instanceof AppError
+        && error.status === 429
+        && error.code === 'AI_RATE_LIMITED'
+        && /rate-limiting/i.test(error.message),
+    );
+  } finally {
+    console.warn = originalWarn;
+  }
+
+  assert.equal(calls, 3);
+  assert.deepEqual(delays, [250, 500]);
+  assert.equal(logs.length, 3);
+  const renderedLogs = JSON.stringify(logs);
+  assert.match(renderedLogs, /"upstreamStatus":429/);
+  assert.match(renderedLogs, /"upstreamCode":429/);
+  assert.match(renderedLogs, /"providerStatus":"RESOURCE_EXHAUSTED"/);
+  assert.match(renderedLogs, /"reason":"RATE_LIMIT_EXCEEDED"/);
+  assert.match(renderedLogs, /"quotaMetric":"generativelanguage\.googleapis\.com\/generate_content_requests"/);
+  assert.doesNotMatch(renderedLogs, /private API key details/);
+  assert.doesNotMatch(renderedLogs, new RegExp(process.env.GEMINI_API_KEY ?? 'test-only-gemini-key'));
+});
+
+test('explicit quota exhaustion is not retried and gives a clear client error', async () => {
+  let calls = 0;
+  setGeminiRetryHooksForTesting({ sleep: async () => {}, random: () => 0 });
+  setGeminiClientForTesting({
+    models: {
+      generateContent: async () => {
+        calls += 1;
+        throw sdkFailure(429, 'Quota exhausted for this model.', { reason: 'QUOTA_EXHAUSTED' });
+      },
+    },
+  });
+
+  await assert.rejects(
+    generateText({ task: 'quota-exhausted', system: 'Reply.', prompt: 'Try.' }),
+    (error: unknown) => error instanceof AppError
+      && error.status === 429
+      && error.code === 'AI_QUOTA_EXHAUSTED'
+      && /quota.*exhausted/i.test(error.message)
+      && /billing/i.test(error.message),
+  );
+  assert.equal(calls, 1);
+});
+
+test('503 service errors retry with bounded backoff and recover', async () => {
+  let calls = 0;
+  const delays: number[] = [];
+  setGeminiRetryHooksForTesting({ sleep: async (milliseconds) => { delays.push(milliseconds); }, random: () => 1 });
+  setGeminiClientForTesting({
+    models: {
+      generateContent: async () => {
+        calls += 1;
+        if (calls === 1) throw sdkFailure(503, 'Temporary service unavailable.');
+        return { text: 'Recovered.', candidates: [{ finishReason: 'STOP' }] };
+      },
+    },
+  });
+
+  assert.equal(await generateText({ task: 'service-retry', system: 'Reply.', prompt: 'Try.' }), 'Recovered.');
+  assert.equal(calls, 2);
+  assert.deepEqual(delays, [250]);
+});
+
+test('authentication and model errors are non-retryable', async () => {
+  for (const item of [
     { status: 401, code: 'AI_AUTH_FAILED' },
     { status: 403, code: 'AI_AUTH_FAILED' },
     { status: 404, code: 'AI_MODEL_UNAVAILABLE' },
-    { status: 503, code: 'AI_UNAVAILABLE' },
-  ];
-  for (const item of cases) {
-    installFailure(item.status);
+    { status: 400, code: 'AI_BAD_REQUEST' },
+  ]) {
+    let calls = 0;
+    setGeminiClientForTesting({
+      models: {
+        generateContent: async () => {
+          calls += 1;
+          throw sdkFailure(item.status, 'private API key details');
+        },
+      },
+    });
     await assert.rejects(
-      generateText({ task: 'mapped-error', system: 'Reply.', prompt: 'Reply.' }),
+      generateText({ task: `non-retry-${item.status}`, system: 'Reply.', prompt: 'Try.' }),
       (error: unknown) => error instanceof AppError
         && error.code === item.code
         && !error.message.includes('private API key'),
     );
+    assert.equal(calls, 1);
   }
+});
+
+test('identical simultaneous generations share one Gemini request', async () => {
+  let calls = 0;
+  setGeminiClientForTesting({
+    models: {
+      generateContent: async () => {
+        calls += 1;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        return { text: 'Shared result.', candidates: [{ finishReason: 'STOP' }] };
+      },
+    },
+  });
+  const options = { task: 'duplicate', system: 'Reply.', prompt: 'Same prompt.' };
+  const [first, second] = await Promise.all([generateText(options), generateText(options)]);
+  assert.deepEqual([first, second], ['Shared result.', 'Shared result.']);
+  assert.equal(calls, 1);
 });
 
 test('network failures return a safe temporary-unavailable error', async () => {

@@ -1,4 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
+import { createHash } from 'node:crypto';
 import { z, type ZodType } from 'zod';
 import { env } from '../config/env.js';
 import { AppError } from '../utils/app-error.js';
@@ -41,6 +42,17 @@ interface GeminiResponse {
   promptFeedback?: { blockReason?: string | null };
 }
 
+interface GeminiDiagnostics {
+  upstreamStatus?: number;
+  providerCode?: string | number;
+  providerStatus?: string;
+  reason?: string;
+  quotaMetric?: string;
+  retryAfterMs?: number;
+  quotaExhausted: boolean;
+  providerMessage?: string;
+}
+
 export interface GeminiClientLike {
   models: {
     generateContent(parameters: {
@@ -54,9 +66,24 @@ export interface GeminiClientLike {
 let cachedClient: GeminiClientLike | undefined;
 let testClient: GeminiClientLike | undefined;
 
+const MAX_GENERATION_ATTEMPTS = 3;
+const RETRY_BASE_DELAY_MS = 250;
+const RETRY_MAX_DELAY_MS = 2000;
+
+interface GeminiRetryTestHooks {
+  sleep?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
+  random?: () => number;
+}
+
+let retryTestHooks: GeminiRetryTestHooks | undefined;
+
 export function setGeminiClientForTesting(client: GeminiClientLike | undefined): void {
   testClient = client;
   if (!client) cachedClient = undefined;
+}
+
+export function setGeminiRetryHooksForTesting(hooks: GeminiRetryTestHooks | undefined): void {
+  retryTestHooks = hooks;
 }
 
 function geminiClient(): GeminiClientLike {
@@ -156,7 +183,7 @@ export async function runWithTimeout<T>(
   }
 }
 
-function upstreamStatus(error: unknown): number | undefined {
+function numericStatus(error: unknown): number | undefined {
   if (!isRecord(error)) return undefined;
   const status = error.status ?? error.statusCode;
   if (typeof status === 'number') return status;
@@ -164,17 +191,184 @@ function upstreamStatus(error: unknown): number | undefined {
   return undefined;
 }
 
-function mapGeminiError(error: unknown): never {
+function parseRetryAfter(value: unknown, now = Date.now()): number | undefined {
+  if (typeof value !== 'string' || !value.trim()) return undefined;
+  const trimmed = value.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) return Math.ceil(Number(trimmed) * 1000);
+  const date = Date.parse(trimmed);
+  return Number.isNaN(date) ? undefined : Math.max(0, date - now);
+}
+
+function parseProviderBody(error: unknown): Record<string, unknown> | undefined {
+  if (!isRecord(error)) return undefined;
+  const candidates: unknown[] = [error.error, error.body];
+  if (typeof error.message === 'string') {
+    const jsonStart = error.message.indexOf('{');
+    if (jsonStart >= 0) candidates.push(error.message.slice(jsonStart));
+  }
+
+  for (const candidate of candidates) {
+    let parsed = candidate;
+    if (typeof parsed === 'string') {
+      try {
+        parsed = JSON.parse(parsed) as unknown;
+      } catch {
+        continue;
+      }
+    }
+    if (!isRecord(parsed)) continue;
+    return isRecord(parsed.error) ? parsed.error : parsed;
+  }
+  return undefined;
+}
+
+function parseRetryDelay(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return value;
+  if (typeof value !== 'string') return undefined;
+  const duration = value.trim().match(/^(\d+(?:\.\d+)?)(ms|s|sec|seconds|m|minutes)?$/i);
+  if (duration) {
+    const amount = Number(duration[1]);
+    const unit = duration[2]?.toLowerCase();
+    if (unit === 'ms') return Math.ceil(amount);
+    if (unit === 'm' || unit === 'minutes') return Math.ceil(amount * 60_000);
+    return Math.ceil(amount * 1000);
+  }
+  const retryPhrase = value.match(/retry\s+(?:after|in)\s+(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds|m|minutes)?/i);
+  if (!retryPhrase) return undefined;
+  return parseRetryDelay(`${retryPhrase[1]}${retryPhrase[2] ?? 's'}`);
+}
+
+function findDiagnosticValue(
+  value: unknown,
+  keys: ReadonlySet<string>,
+  depth = 0,
+): unknown {
+  if (depth > 6 || !isRecord(value)) return undefined;
+  for (const [key, entry] of Object.entries(value)) {
+    if (keys.has(key) && (typeof entry === 'string' || typeof entry === 'number')) return entry;
+  }
+  for (const entry of Object.values(value)) {
+    if (Array.isArray(entry)) {
+      for (const item of entry.slice(0, 30)) {
+        const found = findDiagnosticValue(item, keys, depth + 1);
+        if (found !== undefined) return found;
+      }
+    } else {
+      const found = findDiagnosticValue(entry, keys, depth + 1);
+      if (found !== undefined) return found;
+    }
+  }
+  return undefined;
+}
+
+function responseRetryAfter(error: unknown): number | undefined {
+  if (!isRecord(error) || !isRecord(error.headers)) return undefined;
+  const headers = error.headers;
+  let value: unknown;
+  if (typeof headers.get === 'function') {
+    value = (headers.get as (name: string) => unknown).call(headers, 'retry-after');
+  } else {
+    value = headers['retry-after'] ?? headers['Retry-After'];
+  }
+  return parseRetryAfter(value);
+}
+
+function safeDiagnosticToken(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const token = value.trim();
+  if (!token || token.length > 160 || !/^[A-Za-z0-9_./:-]+$/.test(token)) return undefined;
+  if (env.geminiApiKey && token.includes(env.geminiApiKey)) return undefined;
+  return token;
+}
+
+function safeModelName(): string {
+  return env.geminiApiKey && env.geminiModel.includes(env.geminiApiKey) ? '[redacted]' : env.geminiModel;
+}
+
+function geminiDiagnostics(error: unknown): GeminiDiagnostics {
+  const body = parseProviderBody(error);
+  const providerCodeValue = body?.code;
+  const providerCode = typeof providerCodeValue === 'number'
+    ? providerCodeValue
+    : safeDiagnosticToken(providerCodeValue);
+  const providerStatus = safeDiagnosticToken(body?.status);
+  const reason = safeDiagnosticToken(findDiagnosticValue(body, new Set(['reason'])));
+  const quotaMetric = safeDiagnosticToken(findDiagnosticValue(body, new Set(['quotaMetric', 'quota_metric', 'metricName', 'metric_name'])));
+  const retryInfoValue = findDiagnosticValue(body, new Set(['retryDelay', 'retry_delay']));
+  const retryInfo = parseRetryDelay(retryInfoValue);
+  const message = typeof body?.message === 'string' ? body.message : '';
+  const phraseRetry = parseRetryDelay(message);
+  const headerRetry = responseRetryAfter(error);
+  const hasRetryHint = headerRetry !== undefined || retryInfoValue !== undefined || phraseRetry !== undefined;
+  const status = numericStatus(error) ?? (typeof providerCodeValue === 'number' ? providerCodeValue : undefined);
+  const normalizedReason = reason?.toLowerCase().replace(/[^a-z]/g, '') ?? '';
+  const explicitQuotaExhaustion = status === 402
+    || normalizedReason.includes('quotaexhaust')
+    || /billing|spend cap|prepay|daily quota|quota.{0,40}(?:billing|exhausted|depleted)|(?:exhausted|depleted).{0,40}quota/i.test(message);
+  const retryAfterMs = Math.max(
+    headerRetry ?? 0,
+    retryInfo ?? 0,
+    phraseRetry ?? 0,
+  );
+  const quotaExhausted = (status === 429 || status === 402) && explicitQuotaExhaustion;
+
+  return {
+    upstreamStatus: status,
+    providerCode,
+    providerStatus,
+    reason,
+    quotaMetric,
+    retryAfterMs: hasRetryHint ? retryAfterMs : undefined,
+    quotaExhausted,
+    providerMessage: message,
+  };
+}
+
+function isRetryableGeminiFailure(diagnostics: GeminiDiagnostics): boolean {
+  if (diagnostics.upstreamStatus === 503) return true;
+  if (diagnostics.upstreamStatus !== 429 || diagnostics.quotaExhausted) return false;
+  return true;
+}
+
+function logUpstreamFailure(
+  task: string,
+  model: string,
+  diagnostics: GeminiDiagnostics,
+  attempt: number,
+  willRetry: boolean,
+): void {
+  console.warn('[gemini] upstream request failed', {
+    task,
+    model,
+    upstreamStatus: diagnostics.upstreamStatus ?? null,
+    upstreamCode: diagnostics.providerCode ?? diagnostics.upstreamStatus ?? null,
+    providerStatus: diagnostics.providerStatus ?? null,
+    reason: diagnostics.reason ?? null,
+    quotaMetric: diagnostics.quotaMetric ?? null,
+    retryAfterMs: diagnostics.retryAfterMs ?? null,
+    attempt,
+    willRetry,
+  });
+}
+
+function mapGeminiError(error: unknown, diagnostics = geminiDiagnostics(error)): never {
   if (error instanceof AppError) throw error;
-  const status = upstreamStatus(error);
+  const status = diagnostics.upstreamStatus;
+  if ((status === 429 || status === 402) && diagnostics.quotaExhausted) {
+    throw new AppError(
+      status,
+      'AI_QUOTA_EXHAUSTED',
+      'Gemini reports that the available quota for this project or model is exhausted. Check Google AI Studio usage, rate limits, and billing before retrying.',
+    );
+  }
   if (status === 401 || status === 403) {
-    throw new AppError(503, 'AI_AUTH_FAILED', 'Gemini rejected the configured API credentials.');
+    throw new AppError(503, 'AI_AUTH_FAILED', 'Gemini rejected the configured API credentials. Check the backend API key configuration.');
   }
   if (status === 404) {
     throw new AppError(503, 'AI_MODEL_UNAVAILABLE', 'The configured Gemini model is unavailable.');
   }
   if (status === 429) {
-    throw new AppError(503, 'AI_RATE_LIMITED', 'Gemini is receiving too many requests. Please retry shortly.');
+    throw new AppError(429, 'AI_RATE_LIMITED', 'Gemini is still rate-limiting requests. Please wait before retrying; if this continues, review the project quota and billing.');
   }
   if (status === 400) {
     throw new AppError(502, 'AI_BAD_REQUEST', 'Gemini rejected the generation request.');
@@ -210,7 +404,7 @@ function readResponseText(response: GeminiResponse): string {
   return text;
 }
 
-async function requestGeneration(options: {
+interface RequestGenerationOptions {
   task: string;
   system: string;
   prompt: string;
@@ -218,33 +412,148 @@ async function requestGeneration(options: {
   numPredict: number;
   signal?: AbortSignal;
   jsonSchema?: Record<string, unknown>;
-}): Promise<string> {
+}
+
+interface InFlightGeneration {
+  controller: AbortController;
+  promise: Promise<string>;
+  subscribers: number;
+  settled: boolean;
+}
+
+const inFlightGenerations = new Map<string, InFlightGeneration>();
+
+function generationKey(options: RequestGenerationOptions): string {
+  return createHash('sha256').update(JSON.stringify({
+    model: env.geminiModel,
+    task: options.task,
+    system: options.system,
+    prompt: options.prompt,
+    timeoutMs: options.timeoutMs,
+    numPredict: options.numPredict,
+    jsonSchema: options.jsonSchema ?? null,
+  })).digest('hex');
+}
+
+function retryDelayMs(attempt: number, retryAfterMs: number | undefined): number {
+  const exponentialCeiling = Math.min(RETRY_MAX_DELAY_MS, RETRY_BASE_DELAY_MS * (2 ** (attempt - 1)));
+  const random = retryTestHooks?.random?.() ?? Math.random();
+  const jitteredBackoff = Math.floor(Math.max(0, Math.min(1, random)) * exponentialCeiling);
+  return Math.max(retryAfterMs ?? 0, jitteredBackoff);
+}
+
+function delayWithAbort(milliseconds: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(new AppError(499, 'AI_CANCELLED', 'The AI request was cancelled.'));
+  if (retryTestHooks?.sleep) return retryTestHooks.sleep(milliseconds, signal);
+  if (milliseconds <= 0) return Promise.resolve();
+
+  return new Promise<void>((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, milliseconds);
+    const onAbort = () => {
+      clearTimeout(timeout);
+      signal.removeEventListener('abort', onAbort);
+      reject(new AppError(499, 'AI_CANCELLED', 'The AI request was cancelled.'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function performGenerationWithRetry(
+  options: RequestGenerationOptions,
+  signal: AbortSignal,
+): Promise<string> {
   const startedAt = performance.now();
-  try {
-    const response = await runWithTimeout((abortSignal) => geminiClient().models.generateContent({
-      model: env.geminiModel,
-      contents: options.prompt,
-      config: {
-        systemInstruction: options.system,
-        temperature: 0.2,
-        maxOutputTokens: options.numPredict,
-        ...(options.jsonSchema
-          ? { responseMimeType: 'application/json', responseJsonSchema: options.jsonSchema }
-          : {}),
-        abortSignal,
-        httpOptions: { timeout: options.timeoutMs, retryOptions: { attempts: 1 } },
-      },
-    }), options.timeoutMs, options.signal);
-    return readResponseText(response);
-  } catch (error) {
-    mapGeminiError(error);
-  } finally {
-    console.info('[gemini] generation completed', {
-      task: options.task,
-      model: env.geminiModel,
-      elapsedMs: Math.round(performance.now() - startedAt),
-    });
+  for (let attempt = 1; attempt <= MAX_GENERATION_ATTEMPTS; attempt += 1) {
+    if (signal.aborted) throw new AppError(499, 'AI_CANCELLED', 'The AI request was cancelled.');
+    const remainingMs = options.timeoutMs - (performance.now() - startedAt);
+    if (remainingMs <= 0) throw new AppError(504, 'AI_TIMEOUT', 'Gemini request took too long. Please try again.');
+
+    try {
+      const response = await runWithTimeout((abortSignal) => geminiClient().models.generateContent({
+        model: env.geminiModel,
+        contents: options.prompt,
+        config: {
+          systemInstruction: options.system,
+          temperature: 0.2,
+          maxOutputTokens: options.numPredict,
+          ...(options.jsonSchema
+            ? { responseMimeType: 'application/json', responseJsonSchema: options.jsonSchema }
+            : {}),
+          abortSignal,
+          httpOptions: { timeout: remainingMs, retryOptions: { attempts: 1 } },
+        },
+      }), remainingMs, signal);
+      const text = readResponseText(response);
+      console.info('[gemini] generation succeeded', {
+        task: options.task,
+        model: safeModelName(),
+        attempts: attempt,
+        elapsedMs: Math.round(performance.now() - startedAt),
+      });
+      return text;
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      const diagnostics = geminiDiagnostics(error);
+      const retryable = isRetryableGeminiFailure(diagnostics);
+      const delayMs = retryDelayMs(attempt, diagnostics.retryAfterMs);
+      const timeLeftMs = options.timeoutMs - (performance.now() - startedAt);
+      const willRetry = retryable && attempt < MAX_GENERATION_ATTEMPTS && delayMs < timeLeftMs;
+      logUpstreamFailure(options.task, safeModelName(), diagnostics, attempt, willRetry);
+      if (!willRetry) mapGeminiError(error, diagnostics);
+      await delayWithAbort(delayMs, signal);
+    }
   }
+
+  throw new AppError(503, 'AI_UNAVAILABLE', 'Gemini is temporarily unavailable. Please try again.');
+}
+
+function waitForInFlightGeneration(entry: InFlightGeneration, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) return Promise.reject(new AppError(499, 'AI_CANCELLED', 'The AI request was cancelled.'));
+  entry.subscribers += 1;
+  return new Promise<string>((resolve, reject) => {
+    let completed = false;
+    const finish = (callback: () => void) => {
+      if (completed) return;
+      completed = true;
+      signal?.removeEventListener('abort', onAbort);
+      callback();
+    };
+    const onAbort = () => finish(() => reject(new AppError(499, 'AI_CANCELLED', 'The AI request was cancelled.')));
+    signal?.addEventListener('abort', onAbort, { once: true });
+    entry.promise.then(
+      (value) => finish(() => resolve(value)),
+      (error: unknown) => finish(() => reject(error)),
+    );
+  }).finally(() => {
+    entry.subscribers -= 1;
+    if (entry.subscribers === 0 && !entry.settled) entry.controller.abort();
+  });
+}
+
+async function requestGeneration(options: RequestGenerationOptions): Promise<string> {
+  if (options.signal?.aborted) throw new AppError(499, 'AI_CANCELLED', 'The AI request was cancelled.');
+  const key = generationKey(options);
+  let entry = inFlightGenerations.get(key);
+  if (entry?.controller.signal.aborted) {
+    if (inFlightGenerations.get(key) === entry) inFlightGenerations.delete(key);
+    entry = undefined;
+  }
+  if (!entry) {
+    const controller = new AbortController();
+    entry = { controller, promise: Promise.resolve(''), subscribers: 0, settled: false };
+    const createdEntry = entry;
+    createdEntry.promise = Promise.resolve()
+      .then(() => performGenerationWithRetry(options, controller.signal))
+      .finally(() => {
+        createdEntry.settled = true;
+        if (inFlightGenerations.get(key) === createdEntry) inFlightGenerations.delete(key);
+      });
+    inFlightGenerations.set(key, createdEntry);
+  }
+  return waitForInFlightGeneration(entry, options.signal);
 }
 
 export async function generateStructured<T>(options: AiGenerationOptions<T>): Promise<T> {
