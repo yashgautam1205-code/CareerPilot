@@ -191,6 +191,40 @@ test('HTTP 503 retries with Retry-After before recovering', async () => {
   assert.deepEqual(sleeps, [10]);
 });
 
+test('upstream Gemini 429 preserves source and Retry-After in application errors', async () => {
+  const logEntries: unknown[][] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => { logEntries.push(args); };
+  useFakeGemini(async () => {
+    throw Object.assign(new Error('The model is rate limited.'), {
+      status: 429,
+      headers: { 'retry-after': '16' },
+    });
+  }, { fallbackModel: 'fallback-test-model' });
+
+  try {
+    await assert.rejects(
+      generateText({ task: 'mentor-chat', system: '', prompt: '', timeoutMs: 1000 }),
+      (error: unknown) => error instanceof AppError
+        && error.status === 429
+        && error.code === 'AI_RATE_LIMITED'
+        && error.retryAfterMs === 16_000,
+    );
+  } finally {
+    console.warn = originalWarn;
+  }
+
+  assert.ok(logEntries.some(([event, details]) => (
+    event === '[gemini] upstream request failed'
+    && typeof details === 'object'
+    && details !== null
+    && 'source' in details
+    && details.source === 'gemini_upstream'
+    && 'willFallback' in details
+    && details.willFallback === false
+  )));
+});
+
 test('slow Gemini inference is cancelled at its attempt deadline', async () => {
   let abortObserved = false;
   useFakeGemini((request) => {

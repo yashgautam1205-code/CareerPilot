@@ -3,7 +3,7 @@ import type { ErrorRequestHandler } from 'express';
 import { ZodError } from 'zod';
 import { AppError } from '../utils/app-error.js';
 
-export const errorHandler: ErrorRequestHandler = (error, _req, res, _next) => {
+export const errorHandler: ErrorRequestHandler = (error, req, res, _next) => {
   if (error instanceof ZodError) {
     res.status(400).json({
       success: false,
@@ -47,6 +47,22 @@ export const errorHandler: ErrorRequestHandler = (error, _req, res, _next) => {
   }
 
   if (error instanceof AppError) {
+    if (error.status === 429) {
+      const source = error.code === 'AI_RATE_LIMITED' || error.code === 'AI_QUOTA_EXHAUSTED'
+        ? 'gemini_upstream'
+        : 'application';
+      console.warn('[api] rate-limited response', {
+        source,
+        method: req.method,
+        path: req.path,
+        status: error.status,
+        code: error.code,
+        retryAfterMs: error.retryAfterMs ?? null,
+      });
+    }
+    if (error.retryAfterMs !== undefined && Number.isFinite(error.retryAfterMs) && error.retryAfterMs >= 0) {
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil(error.retryAfterMs / 1000))));
+    }
     res.status(error.status).json({
       success: false,
       message: error.message,

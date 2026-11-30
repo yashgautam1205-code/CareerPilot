@@ -361,6 +361,7 @@ function logUpstreamFailure(
   },
 ): void {
   console.warn('[gemini] upstream request failed', {
+    source: 'gemini_upstream',
     task,
     model,
     ...timing,
@@ -378,6 +379,12 @@ function logUpstreamFailure(
   });
 }
 
+function retryWaitMessage(retryAfterMs: number | undefined): string {
+  if (retryAfterMs === undefined) return 'Please wait before trying again.';
+  const seconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
+  return `Please try again in about ${seconds} seconds.`;
+}
+
 function mapGeminiError(error: unknown, diagnostics = geminiDiagnostics(error)): never {
   if (error instanceof AppError) throw error;
   const status = diagnostics.upstreamStatus;
@@ -385,7 +392,8 @@ function mapGeminiError(error: unknown, diagnostics = geminiDiagnostics(error)):
     throw new AppError(
       status,
       'AI_QUOTA_EXHAUSTED',
-      'AI usage quota has been exhausted. Please contact support.',
+      `AI usage quota has been exhausted. ${retryWaitMessage(diagnostics.retryAfterMs)} If this continues, check your account quota.`,
+      diagnostics.retryAfterMs,
     );
   }
   if (status === 401 || status === 403) {
@@ -395,7 +403,12 @@ function mapGeminiError(error: unknown, diagnostics = geminiDiagnostics(error)):
     throw new AppError(503, 'AI_MODEL_UNAVAILABLE', 'AI services are temporarily busy. Please try again shortly.');
   }
   if (status === 429) {
-    throw new AppError(429, 'AI_RATE_LIMITED', 'Too many AI requests. Please wait before trying again.');
+    throw new AppError(
+      429,
+      'AI_RATE_LIMITED',
+      `Too many AI requests. ${retryWaitMessage(diagnostics.retryAfterMs)}`,
+      diagnostics.retryAfterMs,
+    );
   }
   if (status === 400) {
     throw new AppError(502, 'AI_BAD_REQUEST', 'The AI request could not be processed. Please try again.');

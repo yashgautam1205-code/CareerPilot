@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { MessageCircle, Plus, Send, Sparkles, Trash2 } from 'lucide-react';
-import { apiClient } from '../services/api.js';
+import { MessageCircle, Plus, Send, Sparkles, Trash2, X } from 'lucide-react';
+import { apiClient, ApiError } from '../services/api.js';
 import { Empty, ErrorState, Loading } from './states.js';
 
 interface Message { id: string; role: string; content: string; createdAt: string }
@@ -15,6 +15,9 @@ export function MentorChat() {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(false);
+  const sendingRef = useRef(false);
+  const sendControllerRef = useRef<AbortController | null>(null);
   const retryAction = useRef<() => void>(() => undefined);
 
   const loadConversations = useCallback(async () => {
@@ -29,6 +32,13 @@ export function MentorChat() {
   }, []);
 
   useEffect(() => { void loadConversations(); }, [loadConversations]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      sendControllerRef.current?.abort();
+    };
+  }, []);
 
   const openConversation = async (id: string) => {
     setActiveId(id); setError(null);
@@ -45,25 +55,40 @@ export function MentorChat() {
     if (bodyRef.current) bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
   }, [messages, sending]);
 
-  const send = async () => {
-    if (!input.trim() || sending) return;
-    const text = input.trim();
+  const send = async (message = input) => {
+    const text = message.trim();
+    if (!text || sendingRef.current) return;
+    sendingRef.current = true;
+    const controller = new AbortController();
+    sendControllerRef.current = controller;
     setInput(''); setSending(true); setError(null);
     const optimistic: Message = { id: `local-${Date.now()}`, role: 'USER', content: text, createdAt: new Date().toISOString() };
     setMessages((prev) => [...prev, optimistic]);
     try {
-      const res = await apiClient.post<{ conversationId: string; reply: string }>('/mentor/chat', { message: text, conversationId: activeId ?? undefined }, { timeoutMs: 120_000 });
+      const res = await apiClient.post<{ conversationId: string; reply: string }>('/mentor/chat', { message: text, conversationId: activeId ?? undefined }, { timeoutMs: 120_000, signal: controller.signal });
+      if (!mountedRef.current) return;
       const convId = res.data!.conversationId;
       setActiveId(convId);
       setMessages((prev) => [...prev.filter((m) => m.id !== optimistic.id), { id: `local-user-${Date.now()}`, role: 'USER', content: text, createdAt: new Date().toISOString() }, { id: `local-ai-${Date.now()}`, role: 'ASSISTANT', content: res.data!.reply, createdAt: new Date().toISOString() }]);
       void loadConversations();
     } catch (err) {
+      if (!mountedRef.current) return;
       setMessages((prev) => prev.filter((m) => m.id !== optimistic.id));
       setInput(text);
-      retryAction.current = () => { void send(); };
-      setError(err instanceof Error ? err.message : 'Message failed.');
-    } finally { setSending(false); }
+      retryAction.current = () => { void send(text); };
+      setError(err instanceof ApiError && err.code === 'REQUEST_CANCELLED'
+        ? 'Response cancelled. Your message is ready to send again.'
+        : err instanceof Error ? err.message : 'Message failed.');
+    } finally {
+      if (sendControllerRef.current === controller) {
+        sendControllerRef.current = null;
+        sendingRef.current = false;
+        if (mountedRef.current) setSending(false);
+      }
+    }
   };
+
+  const cancelSend = () => sendControllerRef.current?.abort();
 
   const remove = async (id: string) => {
     try {
@@ -83,7 +108,7 @@ export function MentorChat() {
       <div className="eyebrow"><span className="live-dot" /> YOUR PERSONAL AI COMPANION</div>
       <div className="page-title-row">
         <div><h1>A thought partner for your next chapter.</h1><p className="subhead">Context-aware guidance grounded in your goals and progress.</p></div>
-        <button className="outline-btn" onClick={newChat}><Plus size={14} /> New chat</button>
+        <button className="outline-btn" onClick={newChat} disabled={sending}><Plus size={14} /> New chat</button>
       </div>
 
       {error && <ErrorState message={error} onRetry={() => retryAction.current()} />}
@@ -96,7 +121,7 @@ export function MentorChat() {
               <div className="list-panel">
                 {conversations.map((c) => (
                   <div className={`task-row ${activeId === c.id ? 'done' : ''}`} key={c.id}>
-                    <button type="button" className="task-main" style={{ padding: 0, border: 0, background: 'transparent', textAlign: 'left', color: 'inherit', font: 'inherit' }} onClick={() => openConversation(c.id)} aria-pressed={activeId === c.id}>
+                    <button type="button" className="task-main" style={{ padding: 0, border: 0, background: 'transparent', textAlign: 'left', color: 'inherit', font: 'inherit' }} onClick={() => openConversation(c.id)} aria-pressed={activeId === c.id} disabled={sending}>
                       <b>{c.title || 'Untitled chat'}</b><small>{new Date(c.updatedAt).toLocaleString()}</small>
                     </button>
                     <button className="icon-btn" type="button" title="Delete" aria-label={`Delete ${c.title || 'conversation'}`} onClick={() => void remove(c.id)}><Trash2 size={15} /></button>
@@ -121,7 +146,8 @@ export function MentorChat() {
             </div>
             <div className="chat-input">
               <input value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') void send(); }} placeholder="Ask about your career, skills or next steps…" />
-              <button onClick={send} disabled={sending || !input.trim()}><Send size={16} /></button>
+              {sending && <button className="outline-btn" type="button" onClick={cancelSend} aria-label="Cancel response"><X size={15} /> Cancel</button>}
+              <button onClick={() => void send()} disabled={sending || !input.trim()}><Send size={16} /></button>
             </div>
             <div className="chat-disclaimer">Career guidance preview · AI feedback does not guarantee outcomes.</div>
           </div>
