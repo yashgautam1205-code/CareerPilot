@@ -33,12 +33,17 @@ healthRouter.get('/ai', (_req, res) => {
   const status = checkAiHealth();
   res.status(status.configured ? 200 : 503).json({
     success: status.configured,
-    message: status.configured ? 'Gemini is configured' : 'Gemini is not configured',
+    message: status.configured
+      ? 'Gemini is configured; reachability is checked during generation'
+      : 'Gemini is not configured',
     data: {
       configured: status.configured,
       provider: status.provider,
       model: status.model,
-      status: status.configured ? 'configured' : 'not_configured',
+      fallbackModel: status.fallbackModel,
+      reachable: status.reachable,
+      generationSuccessful: status.generationSuccessful,
+      status: status.status,
     },
   });
 });

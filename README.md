@@ -67,12 +67,23 @@ FRONTEND_ORIGIN=http://localhost:5173
 DATABASE_URL="postgresql://USER:PASSWORD@HOST:5432/careerpilot_ai?schema=public"
 JWT_ACCESS_SECRET=
 GEMINI_API_KEY=
-GEMINI_MODEL=gemini-3.8-flash
+GEMINI_MODEL=gemini-2.5-flash
+GEMINI_FALLBACK_MODEL=gemini-2.5-flash-lite
 GEMINI_TIMEOUT_MS=45000
 GEMINI_MAX_RETRIES=2
+GEMINI_RETRY_BASE_DELAY_MS=250
+GEMINI_RETRY_MAX_DELAY_MS=2000
+# Optional overall deadlines (milliseconds), if a task needs a different budget:
+GEMINI_ROADMAP_TIMEOUT_MS=
+GEMINI_ASSESSMENT_TIMEOUT_MS=
+GEMINI_CAREER_TIMEOUT_MS=
+GEMINI_CHAT_TIMEOUT_MS=
+GEMINI_INTERVIEW_TIMEOUT_MS=
+GEMINI_PROJECT_TIMEOUT_MS=
+GEMINI_SKILL_GAP_TIMEOUT_MS=
 ```
 
-Create a Gemini API key in Google AI Studio and set it as `GEMINI_API_KEY`. The backend requires the key at startup. `GEMINI_MODEL` defaults to `gemini-3.8-flash` and can be changed to another model available on the Gemini Developer API.
+Create a Gemini API key in Google AI Studio and set it as `GEMINI_API_KEY`. The backend requires the key at startup. `GEMINI_MODEL` defaults to `gemini-2.5-flash`; `GEMINI_FALLBACK_MODEL` defaults to no fallback unless configured. Both models must support the Gemini Developer API and structured JSON output. Task-specific deadline variables override the task's built-in budget; `GEMINI_TIMEOUT_MS` is used when a call has no task-specific budget.
 
 Set `JWT_ACCESS_SECRET` to a cryptographically random value of at least 32 bytes. Generate one locally with:
 
@@ -171,9 +182,12 @@ FRONTEND_ORIGIN=https://<your-vercel-domain>
 DATABASE_URL=<managed PostgreSQL connection string>
 JWT_ACCESS_SECRET=<random secret of at least 32 bytes>
 GEMINI_API_KEY=<Gemini API key>
-GEMINI_MODEL=gemini-3.8-flash
+GEMINI_MODEL=gemini-2.5-flash
+GEMINI_FALLBACK_MODEL=gemini-2.5-flash-lite
 GEMINI_TIMEOUT_MS=45000
 GEMINI_MAX_RETRIES=2
+GEMINI_RETRY_BASE_DELAY_MS=250
+GEMINI_RETRY_MAX_DELAY_MS=2000
 ```
 
 Use the managed PostgreSQL connection string required by the Render service. Configure a pre-deploy command of `npx prisma migrate deploy --schema prisma/schema.prisma` so the existing migrations are applied before the new backend starts. Do not run `prisma migrate reset`. Configure secrets through Render's environment settings; do not place them in source control.

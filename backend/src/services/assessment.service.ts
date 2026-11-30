@@ -50,11 +50,11 @@ export async function generateAssessment(userId: string, input: GenerateInput, s
       `Difficulty: ${input.difficulty}; use this exact value in every question.`,
       `Use exactly one correct option per question and set correctOption to one of that question's option keys.`,
       'Use distinct option keys A, B, C and D. Make distractors plausible but clearly incorrect.',
-      'Keep each question focused on the requested category and topic.',
+      'Keep each question focused and concise. Keep option text brief; do not include explanations or rationales.',
     ].filter(Boolean).join('\n'),
     schema: assessmentQuestionsOutputSchema,
     mock: () => ({ questions: mockQuestions(input) }),
-    numPredict: Math.min(1100, 100 + input.questionCount * 100),
+    numPredict: Math.min(1350, 100 + input.questionCount * 125),
     timeoutMs: Math.min(240_000, 90_000 + input.questionCount * 15_000),
     signal,
   });

@@ -79,10 +79,10 @@ export async function generateRoadmap(userId: string, input: GenerateInput, sign
       ? `The student can study ${input.studyHoursPerWeek ?? context.learningHoursPerWeek} hours per week; keep workload within that budget.`
       : 'Weekly study hours were not provided; keep the workload realistic and concise.',
     input.durationWeeks <= 12
-      ? `Return at least one actionable task for every week from 1 through ${input.durationWeeks}.`
-      : `Return 1-3 actionable tasks per four-week phase, with week numbers from 1 through ${input.durationWeeks}.`,
+      ? `Return exactly one actionable task for every week from 1 through ${input.durationWeeks}.`
+      : `Return exactly one actionable task per four-week phase, with week numbers from 1 through ${input.durationWeeks}.`,
     'Include at least one milestone, keep dependencies progressive, and use only the supplied profile and matching career skill gaps.',
-    'Do not claim completed skills or certifications. Each task needs a concrete action and a clear outcome; balance learning, practice and building.',
+    'Do not claim completed skills or certifications. Each task needs a concrete action and a clear outcome; balance learning, practice and building. Keep titles short and descriptions to one concise sentence.',
     'Student context:',
     studentContext,
     gapSummary,
@@ -99,7 +99,7 @@ export async function generateRoadmap(userId: string, input: GenerateInput, sign
       prompt,
       schema: roadmapOutputSchema,
       mock: () => mockTasks(input),
-      numPredict: Math.min(840, 180 + Math.min(input.durationWeeks, 12) * 55),
+      numPredict: Math.min(780, 180 + Math.min(input.durationWeeks, 12) * 50),
       timeoutMs: Math.min(
         240_000,
         150_000 + Math.ceil(input.durationWeeks / 4) * 15_000,

@@ -14,7 +14,7 @@ This file summarizes the current application and the Google Gemini provider migr
 ## Gemini provider migration
 
 - AI service uses Google's official `@google/genai` SDK and the Gemini Developer API.
-- Default model: `gemini-3.8-flash`; `GEMINI_MODEL` can override it.
+- Default model: `gemini-2.5-flash`; `GEMINI_MODEL` can override it. `GEMINI_FALLBACK_MODEL` optionally enables a 503-only fallback.
 - `GEMINI_API_KEY` is validated when backend configuration loads. It is read only in the backend and omitted from API responses and logs.
 - Career recommendations, assessment questions, skill-gap analysis, roadmaps, project recommendations, mentor chat and mock interviews all use the centralized Gemini service.
 - Structured output is requested as JSON Schema, supports JSON surrounded by Markdown fences, then must pass the existing feature Zod schema and domain checks.

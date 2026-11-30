@@ -21,7 +21,7 @@ This audit describes the current source architecture and the previously implemen
 ## Gemini service behavior
 
 - API key is required by backend configuration and never returned to clients.
-- `gemini-3.8-flash` is the default model; `GEMINI_MODEL` selects another enabled model.
+- `gemini-2.5-flash` is the default model; `GEMINI_MODEL` selects another enabled model. `GEMINI_FALLBACK_MODEL` optionally enables a 503-only fallback.
 - Text responses and JSON Schema-constrained responses use one centralized client.
 - Fenced JSON is supported, then output is parsed and validated against feature Zod schemas.
 - Empty, malformed, truncated, semantically inconsistent and provider-failure responses are errors; the application does not silently generate fallback AI content.

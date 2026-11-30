@@ -62,7 +62,7 @@ export function SkillAssessment() {
     if (busy || !category || !Number.isInteger(count) || count < 3 || count > 10) return;
     setBusy(true); setError(null); setResult(null); setAnswers({});
     try {
-      const res = await apiClient.post<{ assessment: Assessment }>('/assessments/generate', { category, difficulty, questionCount: count }, { timeoutMs: 240_000 });
+      const res = await apiClient.post<{ assessment: Assessment }>('/assessments/generate', { category, difficulty, questionCount: count }, { timeoutMs: 255_000 });
       setAssessment(res.data?.assessment ?? null);
     } catch (err) {
       retryAction.current = () => { void generate(); };

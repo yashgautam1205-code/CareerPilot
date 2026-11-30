@@ -2,6 +2,6 @@
 process.env.AI_TEST_MOCK = 'true';
 process.env.NODE_ENV = 'test';
 process.env.GEMINI_API_KEY ??= 'test-only-gemini-key';
-process.env.GEMINI_MODEL ??= 'gemini-3.8-flash';
+process.env.GEMINI_MODEL ??= 'gemini-2.5-flash';
 
 export {};
